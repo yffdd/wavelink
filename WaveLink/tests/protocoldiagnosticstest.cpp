@@ -93,7 +93,8 @@ int main(int argc, char **argv) {
 
         r = parse(text(), "DATA:1;2\r\n", chunk); VERIFY(r.ready && r.offsets[0] == 5 && r.errors[0].contains("可能是分隔符不一致"));
         r = parse(text(), "DATA:1,\r\n", chunk); VERIFY(r.ready && r.offsets[0] == 7 && r.errors[0].contains("第 2 列"));
-        r = parse(text(), "DATA:1\r\n", chunk); VERIFY(r.ready && r.offsets[0] == 6 && r.errors[0].contains("缺少第 2 列"));
+        auto strictText = text(); strictText.insert("missingChannelPolicy", "reject-frame");
+        r = parse(strictText, "DATA:1\r\n", chunk); VERIFY(r.ready && !r.errors.isEmpty() && r.offsets[0] == 6 && r.errors[0].contains("缺少第 2 列"));
         r = parse(text(), "DOTA:1,2\r\n", chunk); VERIFY(r.ready && r.offsets[0] == 1 && r.errors[0].contains("固定前缀不匹配"));
         r = parse(frameChange(text(), "suffix", "END"), "DATA:1,2BAD\r\n", chunk); VERIFY(r.ready && r.offsets[0] == 8 && r.errors[0].contains("固定后缀不匹配"));
         r = parse(text(), "DATA:1,2\n", chunk); VERIFY(r.ready && r.ending.join('\n').contains("CRLF") && r.ending.join('\n').contains("结束符缺失"));

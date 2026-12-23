@@ -4,6 +4,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QJsonArray>
+#include <cmath>
 #include <memory>
 #include <iostream>
 using namespace DataProtocols;
@@ -49,6 +50,69 @@ static Result parse(const ProtocolProfile &profile, const QByteArray &input, int
 }
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv); QString error; ProtocolProfile p;
+    // Ten configured values, five on the wire. Exercise all framing methods
+    // with split markers, coalesced packets and a subsequent complete frame.
+    const auto headBytes = QByteArray::fromHex("AA55"), endBytes = QByteArray::fromHex("0000807F");
+    const auto five = QByteArray::fromHex("0000803F").repeated(5);
+    for (int mode = 0; mode < 5; ++mode) {
+        const bool variable = mode == 1 || mode == 2, array = mode == 2 || mode == 3;
+        auto d = definition(variable, array, true, mode != 4, false);
+        auto f = d["frame"].toObject();
+        if (mode == 3) {
+            f.remove("sizeBytes"); f.insert("mode", "delimiter");
+        }
+        if (array) {
+            d.insert("array", QJsonObject{{"type","float32"}, {"minChannels",10}, {"maxChannels",16}});
+            f.insert("minFrameBytes", variable ? 48 : 46);
+            d.insert("frame", f);
+        }
+        const auto end = mode == 4 ? QByteArray() : endBytes;
+        const auto small = headBytes + (variable ? QByteArray::fromHex("1400") : QByteArray()) + five + end;
+        const auto full = headBytes + (variable ? QByteArray::fromHex("2800") : QByteArray()) + five + five + end;
+        for (bool strict : {false, true}) {
+            if (strict) d.insert("missingChannelPolicy", "reject-frame");
+            VERIFY(ProtocolProfileValidator::profile(d, p, error));
+            for (int chunk : {1, 0, 4096}) {
+                auto r = parse(p, small + full, chunk);
+                VERIFY(r.remaining.isEmpty() && r.bounded && r.frames.size() == (strict ? 1 : 2));
+                VERIFY(r.frames.last() == QVector<double>(10, 1.0));
+                if (!strict) {
+                    VERIFY(r.frames[0].size() == 10 && r.frames[0].mid(0, 5) == QVector<double>(5, 1.0));
+                    for (int i = 5; i < 10; ++i) VERIFY(std::isnan(r.frames[0][i]));
+                }
+                VERIFY(parse(p, full.left(22), chunk).frames.isEmpty());
+            }
+        }
+    }
+    auto named = definition(true, true, true, true, false);
+    QJsonArray overrides;
+    for (int i = 0; i < 10; ++i)
+        overrides.append(QJsonObject{{"id", QString("c%1").arg(i)}, {"index", i}, {"name", QString("Ch%1").arg(i + 1)}});
+    named.insert("channels", overrides);
+    const auto namedPacket = headBytes + QByteArray::fromHex("1400") + five + endBytes;
+    VERIFY(ProtocolProfileValidator::profile(named, p, error));
+    const auto padded = parse(p, namedPacket, 1);
+    VERIFY(padded.frames.size() == 1 && padded.frames.first().size() == 10 && std::isnan(padded.frames.first()[9]));
+    named.insert("missingChannelPolicy", "reject-frame");
+    VERIFY(ProtocolProfileValidator::profile(named, p, error) && parse(p, namedPacket, 1).frames.isEmpty());
+    VERIFY(ProtocolProfileValidator::profile(definition(false, false, false, true, false), p, error));
+    for (int chunk : {1, 0, 4096}) {
+        auto r = parse(p, (five + endBytes).repeated(4), chunk);
+        VERIFY(r.frames.size() == 2 && r.frames.last().size() == 10 && std::isnan(r.frames.last()[5]));
+        r = parse(p, (five.left(4) + endBytes).repeated(3), chunk);
+        VERIFY(r.frames.size() == 1 && r.frames[0][0] == 1 && std::isnan(r.frames[0][1]));
+    }
+    for (bool head : {false, true}) {
+        VERIFY(ProtocolProfileValidator::profile(definition(false, false, head, true, true), p, error));
+        auto packet = (head ? headBytes : QByteArray()) + five;
+        const auto crc = ProtocolChecksum("crc16-modbus").calculate(packet.constData(), packet.size());
+        packet += char(crc); packet += char(crc >> 8); packet += endBytes;
+        auto corrupt = packet; corrupt[5] = char(corrupt[5] ^ 1);
+        for (int chunk : {1, 0, 4096}) {
+            const auto r = parse(p, corrupt + packet + packet, chunk);
+            VERIFY(r.frames.size() == 2 && r.frames[0][4] == 1 && std::isnan(r.frames[0][5]));
+        }
+    }
     // Every delimiter combination in fixed mode, plus dynamic-array and
     // fixed-field length frames, with/without CRC and with optional tails.
     for (bool variable : {false, true}) for (bool array : {false, true}) {
@@ -208,6 +272,16 @@ int main(int argc, char **argv) {
         VERIFY(displayed == intact && recorded == displayed);
         feed(good);
         VERIFY(displayed.size() == 4 && recorded == displayed);
+        live->reset();
+        feed(good.mid(20) + good + good);
+        VERIFY(displayed.size() == 4);
+        feed(good);
+        VERIFY(displayed.size() == 5);
+        feed((five + endBytes).repeated(3));
+        VERIFY(displayed.size() == 6 && recorded.size() == 6);
+        VERIFY(displayed.last()[4] == 1 && std::isnan(displayed.last()[5]) && std::isnan(recorded.last()[5]));
+        feed(good.repeated(3));
+        VERIFY(displayed.size() == 7 && displayed.last() == intact.last());
     }
     // Performance / stable fast path for long acquisition.
     QElapsedTimer elapsed; elapsed.start(); r = parse(p, good.repeated(50000), 8192);

@@ -3,13 +3,39 @@
 #include <QStyleFactory>
 #include <QPalette>
 #include <QColor>
+#include <QComboBox>
+#include <QAbstractItemView>
+#include <QProxyStyle>
 #include <cmath>
+
+namespace {
+class WaveLinkStyle final : public QProxyStyle {
+public:
+    WaveLinkStyle() : QProxyStyle(QStyleFactory::create("Fusion")) {}
+
+    void polish(QWidget *widget) override {
+        QProxyStyle::polish(widget);
+        if (auto combo = qobject_cast<QComboBox *>(widget)) {
+            combo->setMaxVisibleItems(10);
+            combo->view()->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            combo->view()->setVerticalScrollMode(QAbstractItemView::ScrollPerItem);
+        }
+    }
+
+    int styleHint(StyleHint hint, const QStyleOption *option, const QWidget *widget,
+                  QStyleHintReturn *returnData) const override {
+        // Menu-style combo popups ignore maxVisibleItems on noneditable combos.
+        if (hint == SH_ComboBox_Popup) return 0;
+        return QProxyStyle::styleHint(hint, option, widget, returnData);
+    }
+};
+}
 
 void ThemeManager::applyTheme(QApplication *app, Theme theme)
 {
     if (!app) return;
     
-    app->setStyle(QStyleFactory::create("Fusion"));
+    app->setStyle(new WaveLinkStyle);
     
     if (theme == DarkTheme) {
         app->setStyleSheet(getDarkStyleSheet());
@@ -127,8 +153,28 @@ QString ThemeManager::getDarkStyleSheet()
         "QPushButton#btnPausePlot:checked:hover { background-color: #795025; }"
         "QPushButton#btnPausePlot:checked:pressed { background-color: #503315; }"
         "QPushButton#btnPausePlot:focus { border-color: #f0f0f0; }"
-        "QComboBox, QSpinBox, QDoubleSpinBox { background-color: #333333; color: #ffffff; border: 1px solid #555555; padding: 2px; }"
-        "QComboBox QAbstractItemView { background-color: #333333; color: #ffffff; selection-background-color: #00aaff; }"
+        "QSpinBox, QDoubleSpinBox { background-color: #333333; color: #ffffff; border: 1px solid #555555; padding: 2px; }"
+        "QComboBox { background-color: #303236; color: #eeeeee; border: 1px solid #565b63; border-radius: 5px; padding: 3px 7px; combobox-popup: 0; }"
+        "QComboBox:hover { border-color: #8491a0; }"
+        "QComboBox:focus, QComboBox:on { border-color: #4c9bd6; }"
+        "QComboBox:disabled { background-color: #282a2d; color: #858b93; border-color: #41464d; }"
+        "QComboBox QLineEdit { background: transparent; color: #eeeeee; border: none; padding: 0; }"
+        "QComboBox:disabled QLineEdit { color: #858b93; }"
+        "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 23px; background-color: #3b3f45; border-left: 1px solid #565b63; border-top-right-radius: 4px; border-bottom-right-radius: 4px; }"
+        "QComboBox::drop-down:hover, QComboBox::drop-down:on { background-color: #45515f; }"
+        "QComboBox::drop-down:disabled { background-color: #303338; border-left-color: #41464d; }"
+        "QComboBox::down-arrow { image: url(:/combo-arrow-dark.png); width: 10px; height: 7px; }"
+        "QComboBox::down-arrow:disabled { image: url(:/combo-arrow-disabled.png); }"
+        "QComboBox QAbstractItemView { background-color: #2a2d32; color: #eeeeee; border: 1px solid #565b63; border-radius: 4px; padding: 3px; outline: 0; selection-background-color: #27699e; selection-color: #ffffff; }"
+        "QComboBox QAbstractItemView::item { padding: 4px 8px; border-radius: 3px; }"
+        "QComboBox QAbstractItemView::item:hover:!selected { background-color: #3a424d; }"
+        "QComboBox QAbstractItemView::item:selected { background-color: #27699e; color: #ffffff; }"
+        "QComboBox QAbstractItemView::item:disabled { color: #858b93; }"
+        "QComboBox QScrollBar:vertical { background: #2a2d32; width: 10px; margin: 0; }"
+        "QComboBox QScrollBar::handle:vertical { background: #596474; min-height: 22px; border-radius: 4px; margin: 1px; }"
+        "QComboBox QScrollBar::handle:vertical:hover { background: #7c8b9f; }"
+        "QComboBox QScrollBar::add-line:vertical, QComboBox QScrollBar::sub-line:vertical { height: 0; border: none; }"
+        "QComboBox QScrollBar::add-page:vertical, QComboBox QScrollBar::sub-page:vertical { background: transparent; }"
         "QCheckBox { color: #cccccc; font-weight: bold; spacing: 6px; }"
         "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #555555; border-radius: 3px; background-color: #2b2b2b; }"
         "QCheckBox::indicator:hover { border-color: #00aaff; }"
@@ -210,8 +256,28 @@ QString ThemeManager::getLightStyleSheet()
         "QPushButton#btnPausePlot:checked:hover { background-color: #925d16; }"
         "QPushButton#btnPausePlot:checked:pressed { background-color: #67400b; }"
         "QPushButton#btnPausePlot:focus { border-color: #173a68; }"
-        "QComboBox, QSpinBox, QDoubleSpinBox { background-color: #ffffff; color: #333333; border: 1px solid #cccccc; padding: 2px; }"
-        "QComboBox QAbstractItemView { background-color: #ffffff; color: #333333; selection-background-color: #0078d7; selection-color: #ffffff; }"
+        "QSpinBox, QDoubleSpinBox { background-color: #ffffff; color: #333333; border: 1px solid #cccccc; padding: 2px; }"
+        "QComboBox { background-color: #ffffff; color: #26313d; border: 1px solid #b8c1cb; border-radius: 5px; padding: 3px 7px; combobox-popup: 0; }"
+        "QComboBox:hover { border-color: #7b92aa; }"
+        "QComboBox:focus, QComboBox:on { border-color: #287ab8; }"
+        "QComboBox:disabled { background-color: #edf0f3; color: #8a939e; border-color: #cdd3da; }"
+        "QComboBox QLineEdit { background: transparent; color: #26313d; border: none; padding: 0; }"
+        "QComboBox:disabled QLineEdit { color: #8a939e; }"
+        "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 23px; background-color: #edf1f5; border-left: 1px solid #b8c1cb; border-top-right-radius: 4px; border-bottom-right-radius: 4px; }"
+        "QComboBox::drop-down:hover, QComboBox::drop-down:on { background-color: #deebf7; }"
+        "QComboBox::drop-down:disabled { background-color: #e6eaef; border-left-color: #cdd3da; }"
+        "QComboBox::down-arrow { image: url(:/combo-arrow-light.png); width: 10px; height: 7px; }"
+        "QComboBox::down-arrow:disabled { image: url(:/combo-arrow-disabled.png); }"
+        "QComboBox QAbstractItemView { background-color: #ffffff; color: #26313d; border: 1px solid #b8c1cb; border-radius: 4px; padding: 3px; outline: 0; selection-background-color: #287ab8; selection-color: #ffffff; }"
+        "QComboBox QAbstractItemView::item { padding: 4px 8px; border-radius: 3px; }"
+        "QComboBox QAbstractItemView::item:hover:!selected { background-color: #e8f1fa; }"
+        "QComboBox QAbstractItemView::item:selected { background-color: #287ab8; color: #ffffff; }"
+        "QComboBox QAbstractItemView::item:disabled { color: #8a939e; }"
+        "QComboBox QScrollBar:vertical { background: #f0f3f7; width: 10px; margin: 0; }"
+        "QComboBox QScrollBar::handle:vertical { background: #acb8c6; min-height: 22px; border-radius: 4px; margin: 1px; }"
+        "QComboBox QScrollBar::handle:vertical:hover { background: #7b92aa; }"
+        "QComboBox QScrollBar::add-line:vertical, QComboBox QScrollBar::sub-line:vertical { height: 0; border: none; }"
+        "QComboBox QScrollBar::add-page:vertical, QComboBox QScrollBar::sub-page:vertical { background: transparent; }"
         "QLabel { color: #333333; background: transparent; }"
         "QCheckBox { color: #333333; font-weight: bold; }"
         "QMessageBox { background-color: #f0f0f0; color: #333333; }"

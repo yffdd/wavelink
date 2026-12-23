@@ -1,10 +1,13 @@
 #include "protocoleditorwidget.h"
 #include "ProtocolChecksum.h"
+#include "ThinkGearProtocol.h"
+#include "serialbaudrates.h"
 #include "protocolchecksumhelp.h"
 #include <QComboBox>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QSpinBox>
+#include <QDoubleSpinBox>
 #include <QCheckBox>
 #include <QFormLayout>
 #include <QVBoxLayout>
@@ -284,8 +287,9 @@ QJsonObject textExample() {
 }
 bool ProtocolEditorWidget::isBinaryProtocol() const { const auto type = m_type->currentData().toString(); return type == "fixed" || type == "length" || type == "delimiter"; }
 bool ProtocolEditorWidget::isKeyValueProtocol() const { return m_type->currentData().toString() == "keyvalue"; }
+bool ProtocolEditorWidget::isThinkGearProtocol() const { return m_type->currentData().toString() == "thinkgear"; }
 QStringList ProtocolEditorWidget::protocolTypeNames() {
-    return {"文本分隔类型协议", "二进制固定长度类型协议", "二进制长度字段类型协议", "多通道键值协议", "二进制首尾分隔类型协议"};
+    return {"文本分隔类型协议", "二进制固定长度类型协议", "二进制长度字段类型协议", "多通道键值协议", "二进制首尾分隔类型协议", "TGAM / ThinkGear"};
 }
 QJsonObject ProtocolEditorWidget::example(bool binary) {
     auto result = binary ? QJsonDocument::fromJson(R"JSON({"revision":1,"name":"二进制采集","description":"样例 HEX：AA 55 E6 09 33 33 53 40 E7 0D 0A","type":"binary","byteOrder":"little",
@@ -347,10 +351,27 @@ ProtocolEditorWidget::ProtocolEditorWidget(QWidget *parent) : QWidget(parent) {
         "QLineEdit#protocolName:focus { border-color: #1675b5; }");
     updateNameAppearance();
     m_description = new ProtocolDescriptionEdit; m_description->setObjectName("protocolDescription");
-    m_type = choices(protocolTypeNames(), {"text", "fixed", "length", "keyvalue", "delimiter"}); m_type->setObjectName("protocolType");
+    m_type = choices(protocolTypeNames(), {"text", "fixed", "length", "keyvalue", "delimiter", "thinkgear"}); m_type->setObjectName("protocolType");
     addOption(basic, "协议名称", m_name, "协议在列表和主界面中的显示名称，最多 64 个字符。列表随编辑实时更新，保存后才写入协议库。");
     addOption(basic, "协议类型", m_type, "文本分隔：一行一帧。多通道键值：每行一个键和值，所有配置通道收到后组帧。二进制固定长度：总帧长固定。长度字段：按长度分帧，可用动态数组或固定字段。首尾分隔：按帧头和/或帧尾分隔动态数组，无长度字段；默认 JustFloat 式配置。");
-    addOption(basic, "协议说明", m_description, "填写此协议的用途、报文示例和设备说明；输入框随内容和换行自动增高，使用协议配置区域右侧滚动条查看全部内容。列表右键“协议说明”也可查看。不影响数据解码。"); layout->addWidget(basicWidget);
+    addOption(basic, "协议说明", m_description, "填写此协议的用途、报文示例和设备说明；输入框随内容和换行自动增高，使用协议配置区域右侧滚动条查看全部内容。列表右键“协议说明”也可查看。不影响数据解码。");
+    m_serialBaudRate = new QComboBox;
+    m_serialBaudRate->setObjectName("protocolSerialBaudRate");
+    m_serialBaudRate->setEditable(true);
+    m_serialBaudRate->setInsertPolicy(QComboBox::NoInsert);
+    m_serialBaudRate->addItem("None");
+    for (const auto &preset : SerialBaudRates::Presets)
+        m_serialBaudRate->addItem(QString::number(preset.rate));
+    m_serialBaudRate->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("None|[0-9]{1,%1}").arg(QString::number(SerialBaudRates::Maximum).size())), m_serialBaudRate));
+    const QString baudRateHint = "仅在数据接口为串口时生效。None 表示保留主界面当前的波特率。";
+    addOption(basic, "串口波特率", m_serialBaudRate, baudRateHint + " 可从列表选择，也可手动输入整数。");
+    auto baudHint = new QLabel(baudRateHint);
+    baudHint->setObjectName("protocolSerialBaudRateHint");
+    baudHint->setWordWrap(true);
+    basic->addRow(QString(), baudHint);
+    connect(m_serialBaudRate, &QComboBox::currentTextChanged, this, [this] { if (!m_loading) emit edited(); });
+    layout->addWidget(basicWidget);
     m_frameSummary = new QLabel; m_frameSummary->setObjectName("protocolFrameSummary");
     m_frameSummary->setWordWrap(true); m_frameSummary->setTextFormat(Qt::PlainText);
     m_frameSummary->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
@@ -462,13 +483,13 @@ ProtocolEditorWidget::ProtocolEditorWidget(QWidget *parent) : QWidget(parent) {
     addOption(bform, "总帧长（含头尾/校验）", control("sizeBytes", spin(1, 65536, 11)), "固定长度协议每帧的总字节数，包含帧头、数据区、校验、帧尾及其他字节。必须能容纳所有配置字段，且不超过最大帧长。");
     addOption(bform, "数据提取方式", control("binaryLayout", choices({"动态数组（自动读取全部通道）", "固定字段（按通道表提取）"}, {"array", "fields"})), "动态数组：所有数值使用统一类型，按有效数据区长度自动计算通道数，通道表仅覆盖名称和换算。固定字段：按表中每个字段的类型和偏移提取，适合混合类型和旧协议。模式变更仅影响当前草稿，请核对设备报文后保存。");
     addOption(bform, "数组数据类型", control("arrayType", choices({"float32（4 字节，推荐）", "float64（8 字节）", "int8", "uint8", "int16", "uint16", "int32", "uint32"}, {"float32", "float64", "int8", "uint8", "int16", "uint16", "int32", "uint32"})), "动态数据区中每个数值的统一类型。多字节继承协议默认大小端；不能自动猜测类型。有效数据区必须是类型宽度的整数倍，否则整帧拒绝，不丢弃尾部字节。");
-    addOption(bform, "最少通道数", control("arrayMin", spin(1, 256, 1)), "每帧至少包含多少个完整数值。自动布局会据此计算最小总帧长；不要求通道表有对应行。");
+    addOption(bform, "最少通道数", control("arrayMin", spin(1, 256, 1)), "动态数组的最低输出路数。实际路数不足时按“通道不足处理”补 NaN 或拒绝整帧。至少要收到一个完整数值。");
     addOption(bform, "最多通道数", control("arrayMax", spin(1, 256, 256)), "每帧允许的最多通道数，最大 256。超出时拒绝整帧并显示诊断，不静默截断数据。与最大帧长共同限制异常报文。");
     auto autoFrame = new QCheckBox("自动安排帧结构（推荐）"); autoFrame->setChecked(true);
     addOption(bform, "便捷布局", control("autoFrameLayout", autoFrame), "自动排列：帧头 + 长度字段 + 头部保留字节 + 帧头校验 + 动态数据 + 尾部保留字节 + 数据校验 + 帧尾；自动计算偏移、尾部距离、最小帧长和校验范围。关闭后可手动适配数据区与长度字段位置；校验位置、范围和长度修正仍统一自动计算。");
     addOption(bform, "头部保留字节数", control("prefixBytes", spin(0, 1024, 0)), "自动布局中，长度字段之后、帧头校验之前预留的字节，可存放消息类型、序号、设备编号等，不作为波形数值。可用固定字节条件筛选指定消息类型；不自动解释时间戳或序号。");
     addOption(bform, "尾部保留字节数", control("trailerBytes", spin(0, 1024, 0)), "自动布局中，动态数据之后、数据校验之前预留的字节，不作为通道。数据校验包含这些保留字节。生成样例时默认填 00，固定字节条件可指定内容。");
-    addOption(bform, "最小总帧长（字节）", control("minFrameBytes", spin(1, 65536, 11)), "变长协议允许的最短合法报文。动态数组需容纳最少通道数和头尾开销；自动布局时系统计算。低于此值或超过最大帧长时拒绝，并重新寻找帧头。");
+    addOption(bform, "最小总帧长（字节）", control("minFrameBytes", spin(1, 65536, 11)), "按配置路数及头尾开销计算。选择补 NaN 时，允许省略末尾的完整通道，至少要有一个完整数值。动态数组手动设定的额外最小帧长限制仍有效。");
     addOption(bform, "长度字段位置（帧内）", control("lengthOffset", spin(0, 65536, 2)), "长度字段第一个字节在完整帧中的位置，从 0 开始，包含帧头。例如两字节帧头后紧跟长度字节时填 2。");
     addOption(bform, "长度字段类型", control("lengthType", choices({"uint8（1 字节）", "uint16（2 字节）", "uint32（4 字节）"}, {"uint8", "uint16", "uint32"})), "设备发送的无符号长度值 n，uint8/uint16/uint32 分别占 1/2/4 字节，多字节跟随默认大小端。n 的含义由设备协议规定：可代表数据区长度，也可代表整帧长度。按所选长度含义和帧结构自动计算开销，不需手动填写单位或修正；必须匹配设备实际长度定义。");
     m_legacyLengthHint = new QLabel; m_legacyLengthHint->setObjectName("protocolLegacyLengthHint"); m_legacyLengthHint->setWordWrap(true); bform->addRow(m_legacyLengthHint);
@@ -547,17 +568,26 @@ ProtocolEditorWidget::ProtocolEditorWidget(QWidget *parent) : QWidget(parent) {
         m_binaryRows.append(qMakePair(label, field));
         delete row.labelItem; delete row.fieldItem;
     }
+    createThinkGearEditor(frameLayout);
+    m_genericChannels = new QWidget;
+    auto genericLayout = new QVBoxLayout(m_genericChannels);
+    genericLayout->setContentsMargins(0, 0, 0, 0);
+    genericLayout->setSpacing(layout->spacing());
+    layout->addWidget(m_genericChannels);
     auto limitsWidget = new QWidget; limitsWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); auto limits = new QFormLayout(limitsWidget); limits->setContentsMargins(0, 0, 0, 0);
-    addOption(limits, "最大帧长（字节）", control("maxFrameBytes", spin(1, 65536, 4096)), "单帧允许的最大字节数，上限 65536。文本类型包含结束符；二进制类型包含帧头、数据、校验和帧尾。用于限制报文长度，不是波形历史或磁盘缓存上限，过小会拒绝合法报文。"); layout->addWidget(limitsWidget);
-    auto channelTitle = new QLabel("通道配置（数值提取）"); channelTitle->setStyleSheet("font-weight: bold;"); layout->addWidget(channelTitle);
+    addOption(limits, "最大帧长（字节）", control("maxFrameBytes", spin(1, 65536, 4096)), "单帧允许的最大字节数，上限 65536。文本类型包含结束符；二进制类型包含帧头、数据、校验和帧尾。用于限制报文长度，不是波形历史或磁盘缓存上限，过小会拒绝合法报文。"); genericLayout->addWidget(limitsWidget);
+    auto channelTitle = new QLabel("通道配置（数值提取）"); channelTitle->setStyleSheet("font-weight: bold;"); genericLayout->addWidget(channelTitle);
     auto policyWidget = new QWidget; policyWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); auto policy = new QFormLayout(policyWidget); policy->setContentsMargins(0, 0, 0, 0);
     policy->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow); policy->setVerticalSpacing(8); policy->setFormAlignment(Qt::AlignTop);
     addOption(policy, "录制保存数据类型", control("recordingValueMode", choices({"原始数值（默认）", "换算后数值"}, {"raw", "converted"})),
         "每个协议独立保存。原始数值：CSV/WLR 保存通道系数、换算偏移及超限 NaN 替代前的值；换算后数值：保存原始值 × 系数 + 换算偏移，并保留超限处理产生的 NaN。两者都不包含界面数字滤波。未配置通道按系数 1、偏移 0，保留原值。仅影响之后开始的录制；保存数据、独立协议导入导出和全局配置均沿用此选择，导入录制文件不再次换算。");
     addOption(policy, "通道超限处理", control("outOfRangePolicy", choices({"超限通道标记为 NaN，其他通道保留", "拒绝整帧"}, {"nan-channel", "reject-frame"})),
-        "仅针对换算后的有限数值超出最小/最大范围。NaN 模式让超限通道在绘图中显示断点，其他通道保留。原始录制保留超限前的读数，换算录制和波形导出保存替代的 NaN。设备发送的 NaN 按缺失采样点保留。帧结构或校验错误、无效文本、无穷大（Inf）和换算溢出会拒绝整帧。新建二进制、多通道键值协议默认 NaN 模式，文本分隔默认拒绝整帧。"); layout->addWidget(policyWidget);
-    m_dataRegionHint = new QLabel; m_dataRegionHint->setObjectName("protocolDataRegionHint"); m_dataRegionHint->setWordWrap(true); layout->addWidget(m_dataRegionHint);
-    m_channelHint = new QLabel; m_channelHint->setObjectName("protocolChannelsHint"); m_channelHint->setWordWrap(true); layout->addWidget(m_channelHint);
+        "仅针对换算后的有限数值超出最小/最大范围。NaN 模式让超限通道在绘图中显示断点，其他通道保留。原始录制保留超限前的读数，换算录制和波形导出保存替代的 NaN。设备发送的 NaN 按缺失采样点保留。帧结构或校验错误、无效文本、无穷大（Inf）和换算溢出会拒绝整帧。新建二进制、多通道键值协议默认 NaN 模式，文本分隔默认拒绝整帧。");
+    addOption(policy, "通道不足处理", control("missingChannelPolicy", choices({"不足通道标记为 NaN，其他通道保留", "拒绝整帧"}, {"nan-channel", "reject-frame"})),
+        "例如配置 10 路，只收到前 5 路时，默认保留前 5 路，后 5 路在波形和录制中均记为 NaN。也可拒绝整帧。仅处理已确认边界的完整帧，文本空列、无效数值、截断的二进制数值和校验错误仍会拒绝整帧。");
+    genericLayout->addWidget(policyWidget);
+    m_dataRegionHint = new QLabel; m_dataRegionHint->setObjectName("protocolDataRegionHint"); m_dataRegionHint->setWordWrap(true); genericLayout->addWidget(m_dataRegionHint);
+    m_channelHint = new QLabel; m_channelHint->setObjectName("protocolChannelsHint"); m_channelHint->setWordWrap(true); genericLayout->addWidget(m_channelHint);
     m_fields = new QTableWidget(0, 11); m_fields->setObjectName("protocolFields");
     m_fields->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_fields->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -582,11 +612,11 @@ ProtocolEditorWidget::ProtocolEditorWidget(QWidget *parent) : QWidget(parent) {
         "此通道的单行备注，默认留空，可输入中英文、数字和符号（最多 1024 个字符）。随协议保存、复制及独立/全局配置导入导出，不参与解析、数值换算或录制数值。"};
     for (int col = 0; col < fieldHints.size(); ++col) m_fields->horizontalHeaderItem(col)->setToolTip(fieldHints[col]);
     fitChannelHeaders();
-    layout->addWidget(m_fields);
+    genericLayout->addWidget(m_fields);
     auto actions = new QHBoxLayout; auto addFieldBtn = new QPushButton("添加通道"), deleteField = new QPushButton("删除通道"), up = new QPushButton("通道前移"), down = new QPushButton("通道后移");
     addFieldBtn->setObjectName("protocolAddField");
     deleteField->setObjectName("protocolDeleteField"); up->setObjectName("protocolFieldUp"); down->setObjectName("protocolFieldDown");
-    for (auto btn : {addFieldBtn, deleteField, up, down}) actions->addWidget(btn); layout->addLayout(actions);
+    for (auto btn : {addFieldBtn, deleteField, up, down}) actions->addWidget(btn); genericLayout->addLayout(actions);
     layout->addStretch(1); // All spare height belongs HERE, never between forms.
     connect(addFieldBtn, &QPushButton::clicked, this, &ProtocolEditorWidget::addField);
     connect(deleteField, &QPushButton::clicked, this, [this] { if (m_fields->currentRow() >= 0) { m_fields->removeRow(m_fields->currentRow()); recalculateOffsets(); updateChannelTableHeight(); emit edited(); } });
@@ -624,7 +654,7 @@ ProtocolEditorWidget::ProtocolEditorWidget(QWidget *parent) : QWidget(parent) {
             if (m_fields->rowCount() == 0) addField();
             if (value("delimiter").isEmpty() || value("delimiter") == ",") qobject_cast<QLineEdit *>(m_controls["delimiter"])->setText(":");
         }
-        updateType(); if (!m_loading) recalculateOffsets(); dirty();
+        updateType(); if (!m_loading && !isThinkGearProtocol()) recalculateOffsets(); dirty();
     });
     connect(m_fields->horizontalScrollBar(), &QScrollBar::rangeChanged, this, [this] { updateChannelTableHeight(); });
     connect(m_fields->verticalHeader(), &QHeaderView::sectionResized, this, [this] { updateChannelTableHeight(); });
@@ -691,7 +721,7 @@ void ProtocolEditorWidget::updateBinaryControls() {
     if (auto model = qobject_cast<QStandardItemModel *>(meaning->model())) model->item(meaning->findData("elements"))->setEnabled(array);
     if (!array && meaning->currentData() == QJsonValue("elements").toVariant()) { const QSignalBlocker block(meaning); meaning->setCurrentIndex(0); updateArrayLayout(); }
     m_legacyLengthHint->setVisible(false);
-    m_lengthSummary->setText(QString("长度含义：%1。n 是设备发送的长度值，多字节跟随默认大小端。总帧长 T = n×%2 + (%3)，开销由系统根据最小总帧长和固定数据区字节数计算，无需设置修正值。允许总帧长 %4–%5 字节。额外数据可改变帧长，但固定字段模式只提取通道表定义的数值。")
+    m_lengthSummary->setText(QString("长度含义：%1。n 是设备发送的长度值，多字节跟随默认大小端。总帧长 T = n×%2 + (%3)，开销由系统根据最小总帧长和固定数据区字节数计算，无需设置修正值。配置总帧长 %4–%5 字节。短帧按通道不足策略处理，额外数据不增加固定字段。")
         .arg(qobject_cast<QComboBox *>(m_controls["lengthMeaning"])->currentText()).arg(number("lengthUnit")).arg(number("lengthAdjustment"))
         .arg(number("minFrameBytes")).arg(number("maxFrameBytes")));
     if (array) m_lengthSummary->setText(QString("长度含义：%1。总帧长 T = n × %2 + (%3)；动态通道数 N = (T − %4 − %5) / %6。数组必须完整且在通道数限制内。%7")
@@ -752,11 +782,128 @@ void ProtocolEditorWidget::updateArrayLayout() {
     }
     m_syncingFrame = false;
 }
+void ProtocolEditorWidget::createThinkGearEditor(QVBoxLayout *parentLayout) {
+    m_thinkGearPage = new QWidget;
+    m_thinkGearPage->setObjectName("protocolThinkGearPage");
+    auto layout = new QVBoxLayout(m_thinkGearPage);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto settings = new QFormLayout;
+    settings->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    layout->addLayout(settings);
+    m_thinkGearPreset = choices({"选择预设以填写参数", "金牛座蓝牙 2.0 · 16 位", "通用 · 仅指标", "旧型 ThinkGear · 8 位"},
+                                {"", "taurus", "metrics", "raw8"});
+    m_thinkGearPreset->setObjectName("protocolThinkGearPreset");
+    m_thinkGearClock = choices({"16 位原始波形 + 指标", "8 位原始波形 + 指标", "仅指标"}, {"raw16", "raw8", "metrics"});
+    m_thinkGearClock->setObjectName("protocolThinkGearClock");
+    m_thinkGearRate = new QDoubleSpinBox;
+    m_thinkGearRate->setObjectName("protocolThinkGearRate");
+    m_thinkGearRate->setRange(1, 100000);
+    m_thinkGearRate->setDecimals(2);
+    m_thinkGearRate->setKeyboardTracking(false);
+    m_thinkGearRate->setSuffix(" Hz");
+    m_thinkGearApply = new QCheckBox("选用协议时应用采样率");
+    m_thinkGearApply->setObjectName("protocolThinkGearApply");
+    m_thinkGearRecording = choices({"原始数值", "换算后数值"}, {"raw", "converted"});
+    addOption(settings, "设备预设", m_thinkGearPreset, "预设填写波特率、采样率和输出模式；仍可按实际设备修改。");
+    addOption(settings, "输出模式", m_thinkGearClock, "选择设备实际发送的原始波形位宽；只发低频指标的设备请选择仅指标。");
+    addOption(settings, "采样率", m_thinkGearRate, "用于绘图时间轴和录制。原始波形模式填写设备实际采样率，仅指标模式填写指标报文的更新频率。");
+    addOption(settings, "", m_thinkGearApply, "在未连接时选用协议会填写主界面的采样率。");
+    addOption(settings, "录制保存数据", m_thinkGearRecording, "换算后数值 = 原始数值 × 系数 + 换算偏移。");
+    auto note = new QLabel("在原始波形模式下，指标按最近收到的值随波形输出；未收到的字段留空。仅指标模式下，每个包含已选指标的报文输出一组数值。");
+    note->setWordWrap(true);
+    layout->addWidget(note);
+    m_thinkGearFields = new QTableWidget(DataProtocols::TgChannelCount, 6);
+    m_thinkGearFields->setObjectName("protocolThinkGearFields");
+    m_thinkGearFields->setHorizontalHeaderLabels({"启用", "来源字段", "通道名称", "单位", "系数", "换算偏移"});
+    m_thinkGearFields->verticalHeader()->hide();
+    m_thinkGearFields->verticalHeader()->setDefaultSectionSize(qMax(26, m_thinkGearFields->fontMetrics().height() + 8));
+    m_thinkGearFields->horizontalHeader()->setStretchLastSection(true);
+    m_thinkGearFields->setColumnWidth(0, 58);
+    m_thinkGearFields->setColumnWidth(1, 170);
+    m_thinkGearFields->setColumnWidth(2, 155);
+    m_thinkGearFields->setColumnWidth(3, 68);
+    m_thinkGearFields->setColumnWidth(4, 75);
+    for (int col : {4, 5}) m_thinkGearFields->setItemDelegateForColumn(col, new FieldNumberDelegate(false, false, m_thinkGearFields));
+    m_thinkGearFields->setMinimumHeight(280);
+    layout->addWidget(m_thinkGearFields);
+    parentLayout->addWidget(m_thinkGearPage);
+
+    auto dirty = [this] { if (!m_loading) emit edited(); };
+    connect(m_thinkGearPreset, QOverload<int>::of(&QComboBox::activated), this, [this, dirty](int index) {
+        if (!index) return;
+        const bool wasLoading = m_loading;
+        m_loading = true;
+        m_thinkGearClock->setCurrentIndex(index == 1 ? 0 : index == 2 ? 2 : 1);
+        m_thinkGearRate->setValue(index == 1 ? 512 : index == 2 ? 1 : 128);
+        const QString baud = index == 1 ? QStringLiteral("57600") : QStringLiteral("9600");
+        m_serialBaudRate->setCurrentIndex(m_serialBaudRate->findText(baud));
+        m_serialBaudRate->setEditText(baud);
+        m_thinkGearApply->setChecked(true);
+        m_loading = wasLoading;
+        dirty();
+    });
+    connect(m_thinkGearClock, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, dirty] {
+        m_thinkGearFields->setRowHidden(DataProtocols::TgRaw, m_thinkGearClock->currentData() == "metrics");
+        dirty();
+    });
+    connect(m_thinkGearRate, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, dirty);
+    connect(m_thinkGearApply, &QCheckBox::toggled, this, dirty);
+    connect(m_thinkGearRecording, QOverload<int>::of(&QComboBox::currentIndexChanged), this, dirty);
+    connect(m_thinkGearFields, &QTableWidget::itemChanged, this, dirty);
+    const bool wasLoading = m_loading;
+    m_loading = true;
+    loadThinkGearEditor(DataProtocols::ProtocolProfileValidator::thinkGearTemplate());
+    m_loading = wasLoading;
+}
+
+void ProtocolEditorWidget::loadThinkGearEditor(const QJsonObject &definition) {
+    const auto settings = definition.value("thinkGear").toObject();
+    m_thinkGearPreset->setCurrentIndex(0);
+    m_thinkGearClock->setCurrentIndex(m_thinkGearClock->findData(settings.value("clock").toString()));
+    m_thinkGearRate->setValue(settings.value("sampleRate").toDouble());
+    m_thinkGearApply->setChecked(settings.value("applySettings").toBool());
+    m_thinkGearRecording->setCurrentIndex(definition.value("recordingValueMode") == QJsonValue("converted") ? 1 : 0);
+    const auto channels = definition.value("channels").toArray();
+    const auto &fields = DataProtocols::thinkGearChannels();
+    for (int row = 0; row < m_thinkGearFields->rowCount(); ++row) {
+        const auto field = channels[row].toObject();
+        auto enabled = new QTableWidgetItem;
+        enabled->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        enabled->setCheckState(field.value("enabled").toBool() ? Qt::Checked : Qt::Unchecked);
+        m_thinkGearFields->setItem(row, 0, enabled);
+        auto source = new QTableWidgetItem(QString::fromUtf8(fields[row].name));
+        source->setFlags(source->flags() & ~Qt::ItemIsEditable);
+        m_thinkGearFields->setItem(row, 1, source);
+        const QStringList cells{field.value("name").toString(), field.value("unit").toString(),
+            QString::number(field.value("scale").toDouble(1), 'g', 17),
+            QString::number(field.value("bias").toDouble(), 'g', 17)};
+        for (int col = 0; col < cells.size(); ++col)
+            m_thinkGearFields->setItem(row, col + 2, new QTableWidgetItem(cells[col]));
+    }
+}
+
+QJsonObject ProtocolEditorWidget::thinkGearDefinition(QJsonObject result) const {
+    result.insert("type", "thinkgear");
+    result.insert("thinkGear", QJsonObject{{"clock", m_thinkGearClock->currentData().toString()},
+        {"sampleRate", m_thinkGearRate->value()}, {"applySettings", m_thinkGearApply->isChecked()}});
+    result.insert("recordingValueMode", m_thinkGearRecording->currentData().toString());
+    QJsonArray channels;
+    const auto &fields = DataProtocols::thinkGearChannels();
+    for (int row = 0; row < m_thinkGearFields->rowCount(); ++row) {
+        channels.append(QJsonObject{{"id", QString::fromLatin1(fields[row].id)},
+            {"enabled", m_thinkGearFields->item(row, 0)->checkState() == Qt::Checked},
+            {"name", cell(m_thinkGearFields, row, 2)}, {"unit", cell(m_thinkGearFields, row, 3)},
+            {"scale", numeric(cell(m_thinkGearFields, row, 4))}, {"bias", numeric(cell(m_thinkGearFields, row, 5))}});
+    }
+    result.insert("channels", channels);
+    return result;
+}
+
 void ProtocolEditorWidget::updateFrameSummary() {
     if (!m_frameSummary || !m_controls.contains("maxFrameBytes")) return;
     const bool binary = isBinaryProtocol(), lengthFramed = value("frameMode") == "length", delimiterFramed = value("frameMode") == "delimiter";
     const bool variable = lengthFramed || delimiterFramed;
-    m_frameSummary->setVisible(binary); if (!binary) return;
+    m_frameSummary->setVisible(binary || isThinkGearProtocol()); if (!binary && !isThinkGearProtocol()) return;
     auto show = [this](QString text) {
         DataProtocols::ProtocolProfile checked; QString error;
         const bool valid = profile(checked, error);
@@ -767,6 +914,10 @@ void ProtocolEditorWidget::updateFrameSummary() {
             .arg(valid ? "palette(mid)" : "#E85C5C", valid ? QString() : QString(" color: #E85C5C;")));
         m_frameSummary->setText(text);
     };
+    if (isThinkGearProtocol()) {
+        show("ThinkGear：AA AA + 负载长度 + 数据字段 + 负载校验。");
+        return;
+    }
     QByteArray head, tail;
     if (!DataProtocols::ProtocolProfileValidator::parseHex(value("headerHex"), head)
         || !DataProtocols::ProtocolProfileValidator::parseHex(value("tailHex"), tail)) {
@@ -812,24 +963,37 @@ void ProtocolEditorWidget::updateFrameSummary() {
         if ((variable && c) || c * total + n != 0) parts << "其他/保留（" + expression(c, n) + "）";
     }
     QString text = "帧结构：" + parts.join(" + ") + "，单位均为字节。";
-    if (dynamicArray()) text += QString("\n总帧长 T = %1 + N×%2 字节；N 为实际通道数（%3–%4），类型 %5。\n动态数据区 = [%6, T − %7)，自动读取全部完整数值；通道表不限制数量。")
+    if (dynamicArray()) text += QString("\n总帧长 T = %1 + N×%2 字节；N 为实际通道数（配置 %3–%4），类型 %5。\n动态数据区 = [%6, T − %7)，自动读取完整数值，缺少通道时按所选策略处理。")
         .arg(number("payloadOffset") + number("payloadEndOffset")).arg(DataProtocols::ProtocolProfileValidator::typeBytes(value("arrayType")))
         .arg(number("arrayMin")).arg(number("arrayMax")).arg(value("arrayType")).arg(number("payloadOffset")).arg(number("payloadEndOffset"));
     else text += QString("\n总帧长：%1 字节；固定数据区提取 %2 字节。").arg(variable ? "T" : QString::number(total)).arg(number("payloadBytes"));
-    if (lengthFramed) text += QString("\n长度字段含义：%1；T = n×%2 + (%3)，开销由系统计算。允许总帧长 %4–%5 字节。")
+    if (lengthFramed) text += QString("\n长度字段含义：%1；T = n×%2 + (%3)，开销由系统计算。配置总帧长 %4–%5 字节。")
         .arg(qobject_cast<QComboBox *>(m_controls["lengthMeaning"])->currentText()).arg(number("lengthUnit")).arg(number("lengthAdjustment")).arg(number("minFrameBytes")).arg(number("maxFrameBytes"));
     if (delimiterFramed) {
         const QString framing = head.isEmpty() ? "仅帧尾：匹配帧尾 " + QString::fromLatin1(tail.toHex(' ').toUpper())
             : tail.isEmpty() ? "仅帧头：等待下一个帧头 " + QString::fromLatin1(head.toHex(' ').toUpper()) + " 结束上一帧；最后一帧暂存，不按超时截帧"
             : "首尾配对：匹配帧头 " + QString::fromLatin1(head.toHex(' ').toUpper()) + " 与帧尾 " + QString::fromLatin1(tail.toHex(' ').toUpper()) + "；新帧头可重新同步";
-        text += QString("\n分帧方式：%1。没有长度字段，允许总帧长 %2–%3 字节。数组须完整，否则整段拒绝；数据内不能包含分隔标记。")
+        text += QString("\n分帧方式：%1。没有长度字段，配置总帧长 %2–%3 字节。数组须完整，否则整段拒绝；数据内不能包含分隔标记。")
             .arg(framing).arg(number("minFrameBytes")).arg(number("maxFrameBytes"));
     }
     if (dc) text += "\n数据校验覆盖帧起点 0 到校验位之前（含保留字节），不含校验位和帧尾。";
     show(text);
 }
 void ProtocolEditorWidget::updateType() {
+    const bool thinkGear = isThinkGearProtocol();
+    m_thinkGearPage->setVisible(thinkGear);
+    m_genericChannels->setVisible(!thinkGear);
+    if (thinkGear) {
+        m_textFrame->hide();
+        m_binaryFrame->hide();
+        m_devicePresetRow->hide();
+        findChild<QLabel *>("protocol_label_devicePresetRow")->hide();
+        updateFrameSummary();
+        return;
+    }
     const bool binary = isBinaryProtocol(), keyValue = isKeyValueProtocol();
+    m_controls["missingChannelPolicy"]->setVisible(!keyValue);
+    findChild<QLabel *>("protocol_label_missingChannelPolicy")->setVisible(!keyValue);
     while (m_textForm->rowCount()) { auto row = m_textForm->takeRow(0); delete row.labelItem; delete row.fieldItem; }
     for (const auto &row : m_textRows) {
         const bool show = row.second->property("keyValueOnly").toBool() ? keyValue : row.second != m_controls["delimiterMode"] || !keyValue;
@@ -848,7 +1012,7 @@ void ProtocolEditorWidget::updateType() {
     m_fields->horizontalHeaderItem(3)->setToolTip(keyValue ? "匹配接收行中分隔符左侧的键，区分大小写，可为数字或文本。不能重复或含分隔符。移动行只改变输出顺序，不改写键。" : dynamicArray()
         ? "数组元素序号，从 0 开始，0 对应 Ch1。只覆盖该位置的名称、单位和换算；不改变接收数量。不允许重复。配置行排序不改变数组线序。"
         : binary ? "相对固定数据区起点的字节偏移，从 0 开始。新建/移动字段会按类型宽度重新计算；手动布局可覆盖偏移。" : "文本数值列号，从 0 开始：0 对应第 1 列。类型切换及连续布局的增删/移动自动重排；手动非连续映射保留。空列不会自动移位。");
-    m_channelHint->setText(dynamicArray() ? "此表为可选的通道覆盖配置，不限制实际通道数量。序号从 0 开始：0 对应 Ch1；未配置项使用 ChN、系数 1、偏移 0、无单位。按数组线序输出，较短帧中不存在的覆盖项不输出；表格前移/后移仅调整配置行顺序，不改变线序。数据类型和大小端由上方统一指定。" : binary
+    m_channelHint->setText(dynamicArray() ? "按数组线序输出，序号 0 对应 Ch1。预期路数取“最少通道数”和从 0 开始连续配置的路数中较大者，实际不足时按上方策略处理。跳号配置只在对应通道存在时生效。未配置项默认使用 ChN、系数 1、偏移 0、无单位。" : binary
         ? "每行定义一路波形数值：按数据区内偏移、数据类型和大小端读取，再按系数/换算偏移换算。偏移从 0 开始；大小端“默认”继承上方协议设置。"
         : "此表只配置需要自定义名称、单位或换算的列，列号从 0 开始。先按表格顺序输出已配置通道，再按原列顺序追加未配置列：默认 ChN、无单位、原始数值。可不配置任何通道；每帧最多 256 路，空列或无效值拒绝整帧。");
     fitChannelHeaders();
@@ -1048,13 +1212,20 @@ void ProtocolEditorWidget::addField() {
 }
 void ProtocolEditorWidget::setProfile(const DataProtocols::ProtocolProfile &profile) {
     m_loading = true; m_base = profile.definition;
+    const QString baud = profile.serialBaudRate() ? QString::number(profile.serialBaudRate()) : QStringLiteral("None");
+    m_serialBaudRate->setCurrentIndex(m_serialBaudRate->findText(baud));
+    m_serialBaudRate->setEditText(baud);
+    loadThinkGearEditor(profile.isThinkGear() ? m_base : DataProtocols::ProtocolProfileValidator::thinkGearTemplate());
     m_name->setText(profile.name); m_description->setPlainText(profile.description);
     qobject_cast<QCheckBox *>(m_controls["autoChannelLayout"])->setChecked(m_base.value("autoChannelLayout").toBool(false));
     auto policy = qobject_cast<QComboBox *>(m_controls["outOfRangePolicy"]);
     policy->setCurrentIndex(qMax(0, policy->findData(m_base.value("outOfRangePolicy").toString("reject-frame"))));
+    auto missing = qobject_cast<QComboBox *>(m_controls["missingChannelPolicy"]);
+    missing->setCurrentIndex(qMax(0, missing->findData(m_base.value("missingChannelPolicy").toString("nan-channel"))));
     auto recording = qobject_cast<QComboBox *>(m_controls["recordingValueMode"]);
     recording->setCurrentIndex(qMax(0, recording->findData(m_base.value("recordingValueMode").toString("raw"))));
-    const auto frame = m_base.value("frame").toObject();
+    const auto generic = profile.isThinkGear() ? textExample() : m_base;
+    const auto frame = generic.value("frame").toObject();
     qobject_cast<QComboBox *>(m_controls["binaryLayout"])->setCurrentIndex(profile.isDynamicArray() ? 0 : 1);
     qobject_cast<QCheckBox *>(m_controls["autoFrameLayout"])->setChecked(m_base.value("autoFrameLayout").toBool(false));
     const auto array = m_base.value("array").toObject();
@@ -1062,7 +1233,8 @@ void ProtocolEditorWidget::setProfile(const DataProtocols::ProtocolProfile &prof
     qobject_cast<QSpinBox *>(m_controls["arrayMin"])->setValue(array.value("minChannels").toInt(1));
     qobject_cast<QSpinBox *>(m_controls["arrayMax"])->setValue(array.value("maxChannels").toInt(256));
     qobject_cast<QSpinBox *>(m_controls["payloadEndOffset"])->setValue(frame.value("payloadEndOffset").toInt(2));
-    const auto kind = profile.isKeyValue() ? QString("keyvalue") : profile.definition.value("type") == QJsonValue("binary") ? frame.value("mode").toString() : QString("text");
+    const auto kind = profile.isThinkGear() ? QString("thinkgear") : profile.isKeyValue() ? QString("keyvalue") :
+        profile.definition.value("type") == QJsonValue("binary") ? frame.value("mode").toString() : QString("text");
     m_type->setCurrentIndex(qMax(0, m_type->findData(kind)));
     const auto preset = m_base.value("devicePreset").toObject();
     qobject_cast<QCheckBox *>(m_controls["devicePresetEnabled"])->setChecked(preset.value("enabled").toBool());
@@ -1128,7 +1300,7 @@ void ProtocolEditorWidget::setProfile(const DataProtocols::ProtocolProfile &prof
         m_conditions->setItem(row, 0, new QTableWidgetItem(QString::number(c.value("offset").toInt()))); m_conditions->setItem(row, 1, new QTableWidgetItem(c.value("equalsHex").toString()));
     }
     m_fields->setRowCount(0);
-    for (auto v : m_base.value("channels").toArray()) {
+    for (auto v : generic.value("channels").toArray()) {
         auto c = v.toObject(); int row = m_fields->rowCount(); m_fields->insertRow(row);
         QStringList data{c.value("id").toString(), c.value("name").toString(), c.value("unit").toString(), profile.isKeyValue() ? c.value("key").toString() : QString::number(c.value(profile.isDynamicArray() ? "index" : isBinaryProtocol() ? "offset" : "column").toInt()), c.value("type").toString("float32"), c.value("byteOrder").toString(), QString::number(c.value("scale").toDouble(1), 'g', 17), QString::number(c.value("bias").toDouble(), 'g', 17), c.contains("min") ? QString::number(c.value("min").toDouble(), 'g', 17) : QString(), c.contains("max") ? QString::number(c.value("max").toDouble(), 'g', 17) : QString(), c.value("note").toString()};
         for (int col = 0; col < data.size(); ++col) m_fields->setItem(row, col, new QTableWidgetItem(data[col]));
@@ -1139,9 +1311,14 @@ void ProtocolEditorWidget::setProfile(const DataProtocols::ProtocolProfile &prof
 QJsonObject ProtocolEditorWidget::definition() const {
     const bool binary = isBinaryProtocol(), keyValue = isKeyValueProtocol();
     QJsonObject d{{"id", m_base.value("id")}, {"revision", m_base.value("revision")}, {"name", m_name->text()}, {"description", m_description->toPlainText()}, {"type", keyValue ? "keyvalue" : binary ? "binary" : "text"}};
+    const QString baud = m_serialBaudRate->currentText();
+    if (baud != "None") d.insert("serialBaudRate", baud.toInt());
+    if (isThinkGearProtocol()) return thinkGearDefinition(d);
     if (keyValue && m_base.contains("devicePreset")) d.insert("devicePreset", QJsonObject{{"enabled", qobject_cast<QCheckBox *>(m_controls["devicePresetEnabled"])->isChecked()},
         {"interface", "tcp-server"}, {"port", number("devicePresetPort")}, {"separateViews", qobject_cast<QCheckBox *>(m_controls["devicePresetSeparate"])->isChecked()}});
     if (value("outOfRangePolicy") != "reject-frame" || m_base.contains("outOfRangePolicy")) d.insert("outOfRangePolicy", value("outOfRangePolicy"));
+    if (!keyValue && (value("missingChannelPolicy") != "nan-channel" || m_base.contains("missingChannelPolicy")))
+        d.insert("missingChannelPolicy", value("missingChannelPolicy"));
     if (value("recordingValueMode") != "raw" || m_base.contains("recordingValueMode")) d.insert("recordingValueMode", value("recordingValueMode"));
     if (automaticLayout() || m_base.contains("autoChannelLayout")) d.insert("autoChannelLayout", automaticLayout());
     if (dynamicArray()) {
@@ -1204,6 +1381,7 @@ QJsonObject ProtocolEditorWidget::definition() const {
     d.insert("channels", channels); return DataProtocols::ProtocolProfileValidator::standardizeBinary(d);
 }
 bool ProtocolEditorWidget::profile(DataProtocols::ProtocolProfile &output, QString &error) const {
+    if (isThinkGearProtocol()) return DataProtocols::ProtocolProfileValidator::profile(definition(), output, error);
     if (!isBinaryProtocol() && value("terminatorHex").trimmed().isEmpty()) {
         error = "请选择或输入结束符（HEX），文本分隔协议必须有结束符，不能选择‘无’。"; return false;
     }

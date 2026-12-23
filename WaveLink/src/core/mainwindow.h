@@ -236,6 +236,7 @@ private:
     bool m_configRecoveryPending = false;
     quint64 m_protocolRequest = 0;
     int m_protocolApplyInterface = -1, m_protocolAppliedInterface = -1;
+    bool m_applySerialBaudOnClose = false;
     QComboBox *comboCustomProfile = nullptr;
     QLabel *lblProtocolSummary = nullptr;
     
@@ -247,6 +248,7 @@ private:
     void onRecordTimer();
 
 private:
+    void setSerialBaudRate(int rate);
     void setupDataInterfacePanel();
     void setupGlobalSettingsPanel();
     void setupDemoDataPanel();
@@ -341,6 +343,8 @@ private:
     QCheckBox *chkSerialBreak = nullptr;
     QSpinBox *spinSerialBreakMs = nullptr;
     QPushButton *btnSerialBreak = nullptr;
+    QLabel *lblSerialBreakAvailability = nullptr;
+    QString m_serialBreakUnavailableDetail;
     bool m_serialBreakActive = false, m_serialBreakPulse = false;
     bool m_serialBreakPending = false, m_serialBreakSupported = false;
     QDoubleSpinBox *spinFs;
@@ -657,6 +661,7 @@ private:
     QList<QDockWidget *> detachedPlotDocksInDisplayOrder() const;
     void moveDetachedPlot(QDockWidget *dock, int direction);
     void moveChannelToNewPlot(int chIdx);
+    void restoreDevicePresetViewLayout();
     void moveChannelToMainPlot(int chIdx);
     void updatePlotTitle(int plotIdx);
     void onMergeAllViews();

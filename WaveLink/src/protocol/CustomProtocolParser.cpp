@@ -1,6 +1,7 @@
 #include "CustomProtocolParser.h"
 #include <QJsonArray>
 #include <QTextCodec>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -66,7 +67,12 @@ CustomProtocolParser::CustomProtocolParser(const ProtocolProfile &profile, QObje
       m_spaces(QStringLiteral("\\s+")) {
     m_channelNames = profile.outputChannelNames();
     m_recordConverted = profile.recordsConvertedValues();
+    if (profile.isThinkGear()) {
+        configureThinkGear(profile);
+        return;
+    }
     m_markRangeNaN = profile.definition.value("outOfRangePolicy") == QJsonValue("nan-channel");
+    m_padMissing = profile.definition.value("missingChannelPolicy") != QJsonValue("reject-frame");
     const auto d = profile.definition, frame = d.value("frame").toObject();
     m_keyValue = profile.isKeyValue();
     m_text = d.value("type") == QJsonValue("text") || m_keyValue;
@@ -144,6 +150,42 @@ CustomProtocolParser::CustomProtocolParser(const ProtocolProfile &profile, QObje
         f.hasMin = c.contains("min"); f.hasMax = c.contains("max");
         f.min = c.value("min").toDouble(); f.max = c.value("max").toDouble();
         if (m_array) m_arrayOverrides.insert(c.value("index").toInt(), f); else m_fields.append(f);
+    }
+    if (!m_text) {
+        // Keep all non-data bytes, including reserved bytes before the checksum.
+        // A short frame still has to contain the length, conditions and checks.
+        if (!m_array) m_payloadEndOffset = m_minSize - m_payloadOffset - frame.value("payloadBytes").toInt();
+        const int overhead = m_payloadOffset + m_payloadEndOffset;
+        // Older fixed profiles may encode the terminal checksum using absolute
+        // coordinates. Only relocate it when the range ends exactly at that field.
+        if (!m_variable && !m_delimiterFramed && m_checksum.width() && !m_checkFromEnd && !m_checkToEnd &&
+            m_checkStart + m_checkLength == m_checkOffset && m_checkOffset + m_checksum.width() + m_tail.size() == m_size) {
+            m_checkFromEnd = m_checkToEnd = true;
+            m_checkEndOffset = m_checkOffset = m_size - m_checkOffset;
+        }
+        const bool movableCheck = !m_checksum.width() ||
+            (m_checkFromEnd && m_checkToEnd && m_checkOffset <= m_payloadEndOffset && m_checkEndOffset >= m_checkOffset);
+        const bool canShorten = m_padMissing && movableCheck &&
+            (!m_variable || m_lengthOffset + m_lengthWidth <= m_payloadOffset);
+        if (m_array) {
+            // A larger, explicitly configured byte minimum remains a hard limit.
+            if (canShorten && m_minSize == overhead + m_arrayMin * m_arrayField.width)
+                m_minSize = overhead + m_arrayField.width;
+            // Named channels 0..N-1 define a baseline. Isolated overrides for
+            // optional higher indices must not expand every dynamic packet.
+            int configured = 0;
+            while (m_arrayOverrides.contains(configured)) ++configured;
+            m_arrayMin = qMax(m_arrayMin, configured);
+        } else {
+            // Only whole trailing fields may be omitted. A split read, a gap
+            // between fields, or a partial scalar cannot define a frame end.
+            for (const auto &field : m_fields) {
+                const int end = field.offset + field.width + m_payloadEndOffset;
+                if (end < m_minSize) m_shortFrameSizes.append(end);
+            }
+            std::sort(m_shortFrameSizes.begin(), m_shortFrameSizes.end());
+            if (canShorten && !m_shortFrameSizes.isEmpty()) m_minSize = m_shortFrameSizes.first();
+        }
     }
     if (m_keyValue) {
         m_keyReceived.resize(m_fields.size()); m_groupRaw.resize(m_fields.size()); m_groupValues.resize(m_fields.size());
@@ -283,7 +325,7 @@ void CustomProtocolParser::publish(const QVector<double> &raw, const QVector<dou
 int CustomProtocolParser::processData(const char *data, int size) {
     if (!data || size <= 0) return 0;
     const auto bytes = QByteArray::fromRawData(data, size);
-    const int consumed = m_text ? processText(bytes) : processBinary(bytes);
+    const int consumed = m_thinkGear ? processThinkGear(bytes) : m_text ? processText(bytes) : processBinary(bytes);
     m_stats.consumedBytes += quint64(consumed); return consumed;
 }
 bool CustomProtocolParser::decodeText(const QByteArray &line, QVector<double> &raw, QVector<double> &values, Failure &error) const {
@@ -294,13 +336,18 @@ bool CustomProtocolParser::decodeText(const QByteArray &line, QVector<double> &r
     int outputCount = m_fields.size();
     for (int column = 0; column < columns.size(); ++column)
         if (!m_textConfiguredColumns.contains(column)) ++outputCount;
-    if (outputCount == 0 || outputCount > MaxChannels) {
+    if (columns.isEmpty()) { error = QStringLiteral("文本帧没有数值列"); return false; }
+    if (outputCount > MaxChannels) {
         error = QStringLiteral("文本帧输出通道数 %1 不在允许范围 1–%2 内；整帧拒绝，不截断数据").arg(outputCount).arg(MaxChannels);
         return false;
     }
     raw.reserve(outputCount); values.reserve(outputCount);
     for (int i = 0; i < m_fields.size(); ++i) {
         const auto &f = m_fields[i];
+        if (f.offset >= columns.size() && m_padMissing) {
+            raw.append(qQNaN()); values.append(qQNaN());
+            continue;
+        }
         if (f.offset >= columns.size()) { error = {QStringLiteral("通道 %1 缺少第 %2 列：实际只有 %3 列（配置列号 %4，从 0 开始）。%5")
             .arg(i + 1).arg(f.offset + 1).arg(columns.size()).arg(f.offset).arg(delimiterHint(body)), bom + text.left(text.size() - m_suffix.size()).toUtf8().size()}; return false; }
         auto token = columns[f.offset]; if (m_trim) token = token.trimmed();
@@ -362,17 +409,22 @@ double CustomProtocolParser::readNumber(const char *data, const Field &f) {
     return double(bits);
 }
 bool CustomProtocolParser::decodeBinary(const char *frame, int size, QVector<double> &raw, QVector<double> &values, Failure &error, bool &checksumFailure) const {
+    if (size < m_minSize) { error = QStringLiteral("帧长不足，无法读取完整通道"); return false; }
     if (!m_tail.isEmpty() && std::memcmp(frame + size - m_tail.size(), m_tail.constData(), size_t(m_tail.size()))) {
         const int start = size - m_tail.size(); const auto actual = QByteArray::fromRawData(frame + start, m_tail.size());
         error = {QStringLiteral("帧尾不匹配：帧内 [%1, %2) 应为 %3，实际为 %4。请核对帧尾、总帧长及数据字节数（当前总帧长 %5）。")
             .arg(start).arg(size).arg(hexBytes(m_tail), hexBytes(actual)).arg(size), start + firstMismatch(actual, m_tail)}; return false;
     }
-    for (const auto &condition : m_conditions)
+    for (const auto &condition : m_conditions) {
+        if (condition.first + condition.second.size() > size) {
+            error = QStringLiteral("固定字节条件超出当前帧范围"); return false;
+        }
         if (std::memcmp(frame + condition.first, condition.second.constData(), size_t(condition.second.size()))) {
             const auto actual = QByteArray::fromRawData(frame + condition.first, condition.second.size());
             error = {QStringLiteral("固定字节条件不匹配：帧内 [%1, %2) 预期 %3，实际 %4；请核对命令码/保留字节及条件偏移。")
                 .arg(condition.first).arg(condition.first + condition.second.size()).arg(hexBytes(condition.second), hexBytes(actual)), condition.first + firstMismatch(actual, condition.second)}; return false;
         }
+    }
     if (m_checksum.width()) {
         const int position = m_checkFromEnd ? size - m_checkOffset : m_checkOffset;
         const int length = m_checkToEnd ? size - m_checkEndOffset - m_checkStart : m_checkLength;
@@ -397,21 +449,39 @@ bool CustomProtocolParser::decodeBinary(const char *frame, int size, QVector<dou
         if (bytes <= 0 || bytes % m_arrayField.width) { error = {QStringLiteral("动态数据区 [%1, %2) 共 %3 字节，不能完整组成 %4 字节数值（余 %5 字节）；请检查类型、长度和保留字节，不截断尾部。")
             .arg(m_payloadOffset).arg(size - m_payloadEndOffset).arg(bytes).arg(m_arrayField.width).arg(qMax(0, bytes) % m_arrayField.width), m_payloadOffset}; return false; }
         count = bytes / m_arrayField.width;
-        if (count < m_arrayMin || count > m_arrayMax) { error = QStringLiteral("动态数组 %1 路超出允许的 %2–%3 路，拒绝整帧，不截断通道").arg(count).arg(m_arrayMin).arg(m_arrayMax); return false; }
+        if ((!m_padMissing && count < m_arrayMin) || count > m_arrayMax) { error = QStringLiteral("动态数组 %1 路超出允许的 %2–%3 路，拒绝整帧，不截断通道").arg(count).arg(m_arrayMin).arg(m_arrayMax); return false; }
+        count = qMax(count, m_arrayMin);
     }
+    const int payloadEnd = size - m_payloadEndOffset;
     raw.reserve(count); values.reserve(count);
     for (int i = 0; i < count; ++i) {
         const auto f = m_array ? m_arrayOverrides.value(i, m_arrayField) : m_fields[i];
-        const double number = readNumber(frame + (m_array ? m_payloadOffset + i * f.width : f.offset), f);
+        const int position = m_array ? m_payloadOffset + i * f.width : f.offset;
+        if (position + f.width > payloadEnd) {
+            if (!m_padMissing || position < payloadEnd) {
+                error = {QStringLiteral("通道 %1 数据不完整，需要 %2 字节，实际 %3 字节。")
+                    .arg(i + 1).arg(f.width).arg(qMax(0, payloadEnd - position)), payloadEnd};
+                return false;
+            }
+            raw.append(qQNaN()); values.append(qQNaN());
+            continue;
+        }
+        const double number = readNumber(frame + position, f);
         double converted;
         if (!convert(number, f, converted)) {
-            const int position = m_array ? m_payloadOffset + i * f.width : f.offset;
             error = {QStringLiteral("通道 %1，帧内 [%2, %3)，原始 HEX %4：%5")
                 .arg(i + 1).arg(position).arg(position + f.width).arg(hexBytes(QByteArray::fromRawData(frame + position, f.width)), valueFailure(number, f)), position}; return false;
         }
         raw.append(number); values.append(converted);
     }
     return true;
+}
+bool CustomProtocolParser::shortChecksumMatches(const char *frame, int size) const {
+    if (size < m_minSize) return false;
+    if (!m_checksum.width()) return true;
+    const int length = size - m_checkEndOffset - m_checkStart;
+    return length > 0 && m_checksum.calculate(frame + m_checkStart, length) ==
+        unsignedValue(frame + size - m_checkOffset, m_checksum.width(), m_checkBig);
 }
 int CustomProtocolParser::binaryFrameSize(const char *frame, int available, Failure &error, bool &checksumFailure) const {
     if (m_headerChecksum.width()) {
@@ -427,7 +497,30 @@ int CustomProtocolParser::binaryFrameSize(const char *frame, int available, Fail
                 .arg(hexBytes(expected), hexBytes(actual)).arg(m_headerCheckStart).arg(m_headerCheckStart + m_headerCheckLength), m_headerCheckOffset + firstMismatch(actual, expected)}; return -1;
         }
     }
-    if (!m_variable) return m_size;
+    if (!m_variable) {
+        // A transport read boundary is never evidence for a shorter frame.
+        // With a header but no tail, keep the next header for the next call.
+        if (m_tail.isEmpty() || m_minSize < m_size) {
+            const auto &marker = m_tail.isEmpty() ? m_header : m_tail;
+            for (int end : m_shortFrameSizes) {
+                const int offset = end - m_tail.size();
+                if (offset + marker.size() > available) break;
+                if (std::memcmp(frame + offset, marker.constData(), size_t(marker.size()))) continue;
+                // A marker inside an otherwise intact fixed frame can be data.
+                // With lookahead, require the next header after an unchecked
+                // early tail before cutting the frame at that position.
+                if (!m_tail.isEmpty() && !m_checksum.width() && available > end &&
+                    std::memcmp(frame + end, m_header.constData(), size_t(qMin(available - end, m_header.size()))))
+                    continue;
+                if (end < m_minSize) {
+                    error = QStringLiteral("通道不足，下一帧头位于偏移 %1，配置帧长为 %2。").arg(end).arg(m_size);
+                    return -1;
+                }
+                if (shortChecksumMatches(frame, end)) return end;
+            }
+        }
+        return m_size;
+    }
     if (available < m_lengthOffset + m_lengthWidth) return 0;
     // Never allocate according to an untrusted length or narrow it to int
     // before checking the configured limits.
@@ -445,7 +538,7 @@ int CustomProtocolParser::binaryFrameSize(const char *frame, int available, Fail
                 .arg(total).arg(m_payloadOffset).arg(total - m_payloadEndOffset).arg(payload).arg(m_arrayField.width).arg(qMax(0, payload) % m_arrayField.width), m_lengthOffset}; return -1;
         }
         const int count = payload / m_arrayField.width;
-        if (count < m_arrayMin || count > m_arrayMax) {
+        if ((!m_padMissing && count < m_arrayMin) || count > m_arrayMax) {
             error = {QStringLiteral("长度字段对应 %1 路动态数组，超出允许的 %2–%3 路（数据区 %4 字节，每路 %5 字节）；拒绝整帧，不截断通道。")
                 .arg(count).arg(m_arrayMin).arg(m_arrayMax).arg(payload).arg(m_arrayField.width), m_lengthOffset}; return -1;
         }
@@ -471,15 +564,49 @@ int CustomProtocolParser::processTailDelimitedFixed(const QByteArray &bytes) {
     const bool checkSpan = !m_checksum.width();
     constexpr int confirmationFrames = 3;
     while (pos < bytes.size()) {
-        int tail;
+        int tail, span = m_size;
         if (checkSpan) {
-            if (!m_fixedTailDiscardedBytes && bytes.size() - pos < m_size) return pos;
+            const int available = bytes.size() - pos;
+            const char *data = bytes.constData() + pos;
+            auto endsAt = [&](int end) {
+                return end <= available && !std::memcmp(data + end - m_tail.size(), m_tail.constData(), size_t(m_tail.size()));
+            };
+            if (!m_fixedTailDiscardedBytes && available < m_size &&
+                (!m_fixedTailValidStreak || available < m_fixedTailSpan)) {
+                // Three short frames can occupy less space than one configured
+                // frame. Do not wait for a fourth packet to confirm them.
+                if (available < confirmationFrames * m_minSize) return pos;
+                for (int candidate : m_shortFrameSizes) {
+                    if (confirmationFrames * candidate > available) break;
+                    if (endsAt(candidate) && endsAt(2 * candidate) && endsAt(3 * candidate)) {
+                        span = candidate;
+                        break;
+                    }
+                }
+                if (span == m_size) return pos;
+            }
             // Check the expected position first. A matching marker inside a
             // correctly sized payload is still ordinary data.
-            if (!m_fixedTailDiscardedBytes &&
-                std::memcmp(bytes.constData() + pos + m_size - m_tail.size(), m_tail.constData(), size_t(m_tail.size())) == 0) {
-                tail = pos + m_size - m_tail.size();
+            if (!m_fixedTailDiscardedBytes && endsAt(span)) {
+                tail = pos + span - m_tail.size();
+                // In JustFloat the tail is +Inf. If multiple smaller frames
+                // fit exactly, the combined payload cannot be a valid frame.
+                if (span == m_size && m_minSize < m_size) {
+                    const int first = bytes.indexOf(m_tail, pos) + m_tail.size() - pos;
+                    if (first < span && m_shortFrameSizes.contains(first) && span % first == 0) {
+                        QVector<double> raw, values; Failure error; bool checksum = false;
+                        if (!decodeBinary(data, span, raw, values, error, checksum)) {
+                            span = first;
+                            tail = pos + span - m_tail.size();
+                        }
+                    }
+                }
+            } else if (!m_fixedTailDiscardedBytes && m_minSize < m_size &&
+                       (tail = bytes.indexOf(m_tail, pos)) >= 0 && tail + m_tail.size() - pos < m_size &&
+                       m_shortFrameSizes.contains(tail + m_tail.size() - pos)) {
+                span = tail + m_tail.size() - pos;
             } else {
+                if (!m_fixedTailDiscardedBytes && available < m_size) return pos;
                 m_fixedTailValidStreak = 0;
                 // The last m_size bytes before a later tail might splice two
                 // damaged frames. Discard the whole span and resync at its tail.
@@ -505,28 +632,38 @@ int CustomProtocolParser::processTailDelimitedFixed(const QByteArray &bytes) {
             // even when a connection starts mid-frame or after a corrupt prefix.
             tail = bytes.indexOf(m_tail, search);
             if (tail < 0) break;
+            const int candidateStart = search > pos ? search - 1 + m_tail.size() : pos;
+            const int candidate = tail + m_tail.size() - candidateStart;
+            if (candidate < m_size && m_shortFrameSizes.contains(candidate) &&
+                shortChecksumMatches(bytes.constData() + candidateStart, candidate)) span = candidate;
         }
-        const int end = tail + m_tail.size(), start = end - m_size;
+        const int end = tail + m_tail.size(), start = end - span;
         search = tail + 1;
         // This may be the end of the initial partial frame OR a marker inside
         // an incomplete payload. Keep preceding bytes for later candidates.
         if (start < pos) continue;
         QVector<double> raw, values; Failure error; bool checksum = false;
-        if (!decodeBinary(bytes.constData() + start, m_size, raw, values, error, checksum)) {
+        if (!decodeBinary(bytes.constData() + start, span, raw, values, error, checksum)) {
             reject(start, error, checksum);
             if (checkSpan) {
                 m_fixedTailValidStreak = 0;
-                m_stats.discardedBytes += quint64(m_size);
+                m_stats.discardedBytes += quint64(span);
                 pos = end;
             }
             continue;
         }
         m_stats.discardedBytes += quint64(start - pos);
-        if (checkSpan && m_confirmLiveSync && m_fixedTailValidStreak < confirmationFrames) {
+        if (m_fixedTailSpan != span) {
+            m_fixedTailSpan = span;
+            m_fixedTailValidStreak = 0;
+        }
+        // A single short tail-only fragment could be the end of the first
+        // packet after reconnect. Require a stable span before publishing it.
+        if (checkSpan && (m_confirmLiveSync || span < m_size) && m_fixedTailValidStreak < confirmationFrames) {
             ++m_fixedTailValidStreak;
             if (m_fixedTailValidStreak < confirmationFrames) {
                 // Do not replay tentative frames with a later read's timestamp.
-                m_stats.discardedBytes += quint64(m_size);
+                m_stats.discardedBytes += quint64(span);
                 pos = end;
                 continue;
             }
@@ -660,6 +797,14 @@ QStringList CustomProtocolParser::testInputDiagnostics(const QByteArray &input, 
     QStringList messages;
     auto at = [&](quint64 offset, const QString &reason) { messages.append(QStringLiteral("字节偏移 %1：%2").arg(offset).arg(reason)); };
     const quint64 base = m_stats.consumedBytes;
+    if (m_thinkGear) {
+        if (!remaining.isEmpty()) at(base, QStringLiteral("TGAM 报文未收完整，剩余 %1 字节。").arg(remaining.size()));
+        if (!m_stats.validFrames && m_thinkGearPacketSeen)
+            at(0, QStringLiteral("收到通过校验的 TGAM 报文，但未包含所选输出模式需要的字段。请核对原始波形位宽或改选仅指标。"));
+        else if (!m_stats.validFrames && !m_stats.rejectedFrames && remaining.isEmpty())
+            at(0, QStringLiteral("未发现 TGAM 同步字 AA AA。请核对输入是否为接收到的二进制报文。"));
+        return messages;
+    }
     if (m_text) {
         if (!remaining.isEmpty()) {
             QString hint;
@@ -709,6 +854,8 @@ QStringList CustomProtocolParser::testInputDiagnostics(const QByteArray &input, 
             const int tail = input.indexOf(m_tail);
             if (tail < 0) at(input.size(), QStringLiteral("未找到帧尾 %1；当前为仅帧尾分帧，固定总帧长 %2 字节，输入共 %3 字节，末尾实际为 %4。请检查帧尾及字节数量。")
                 .arg(hexBytes(m_tail)).arg(m_size).arg(input.size()).arg(hexBytes(input.right(m_tail.size()))));
+            else if (!m_checksum.width() && m_minSize < m_size && m_shortFrameSizes.contains(tail + m_tail.size()))
+                at(tail, QStringLiteral("检测到仅有帧尾的短帧。请提供连续 3 帧长度一致的完整样例以确认同步，或改用首尾分隔协议。"));
             else if (tail + m_tail.size() < m_size) at(tail, QStringLiteral("帧尾标记前字节不足：首个标记 %1 在 [%2, %3)，截至此处只有 %3 字节，配置总帧长为 %4。可能从半帧开始，或帧长/标记配置不符。")
                 .arg(hexBytes(m_tail)).arg(tail).arg(tail + m_tail.size()).arg(m_size));
             explained = !messages.isEmpty();

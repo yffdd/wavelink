@@ -1,5 +1,7 @@
 #include "ProtocolProfile.h"
 #include "ProtocolChecksum.h"
+#include "ThinkGearProtocol.h"
+#include "serialbaudrates.h"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -14,6 +16,16 @@ QJsonArray ProtocolProfile::outputChannels(int count) const {
     count = qBound(0, count, MaxChannels);
     const auto configured = definition.value("channels").toArray();
     QJsonArray result; QSet<int> columns; QSet<QString> ids;
+    if (isThinkGear()) {
+        const bool metrics = definition.value("thinkGear").toObject().value("clock") == QJsonValue("metrics");
+        for (const auto &entry : configured) {
+            const auto field = entry.toObject();
+            if (result.size() == count) break;
+            if (field.value("enabled").toBool() && !(metrics && field.value("id") == QJsonValue("raw")))
+                result.append(field);
+        }
+        return result;
+    }
     if (isDynamicArray()) {
         count = qMin(count, definition.value("array").toObject().value("maxChannels").toInt(MaxChannels));
         QMap<int, QJsonObject> overrides;
@@ -167,6 +179,19 @@ QJsonObject ProtocolProfileValidator::keyValueTemplate(bool cbf) {
     if (cbf) result.insert("devicePreset", QJsonObject{{"enabled", true}, {"interface", "tcp-server"}, {"port", 4970}, {"separateViews", true}});
     return result;
 }
+
+QJsonObject ProtocolProfileValidator::thinkGearTemplate() {
+    QJsonArray channels;
+    for (const auto &field : thinkGearChannels()) {
+        channels.append(QJsonObject{{"id", QString::fromLatin1(field.id)}, {"name", QString::fromUtf8(field.name)},
+            {"unit", QString::fromUtf8(field.unit)}, {"enabled", true}, {"scale", 1.0}, {"bias", 0.0}});
+    }
+    return QJsonObject{{"id", QUuid::createUuid().toString(QUuid::WithoutBraces)}, {"revision", 1},
+        {"name", "TGAM / ThinkGear"}, {"type", "thinkgear"},
+        {"description", "解析标准 ThinkGear 二进制字节流，兼容原始波形和低频指标。按设备选择输出模式、参数和通道。"},
+        {"thinkGear", QJsonObject{{"clock", "raw16"}, {"sampleRate", 512.0}, {"applySettings", true}}},
+        {"channels", channels}};
+}
 bool ProtocolProfileValidator::selection(const QJsonObject &input, ProtocolSelection &output, QString &error) {
     error.clear();
     if (!keys(input, {"kind", "id", "bigEndian"}, error) || !input.value("kind").isString() || !input.value("id").isString())
@@ -234,7 +259,10 @@ QJsonObject ProtocolProfileValidator::standardizeBinary(QJsonObject d, bool repa
 
 bool ProtocolProfileValidator::profile(const QJsonObject &input, ProtocolProfile &output, QString &error) {
     error.clear(); QJsonObject result = input;
-    if (!keys(input, {"id", "revision", "name", "description", "type", "byteOrder", "frame", "checksum", "headerChecksum", "array", "conditions", "channels", "outOfRangePolicy", "autoChannelLayout", "autoFrameLayout", "devicePreset", "recordingValueMode"}, error)) return false;
+    if (!keys(input, {"id", "revision", "name", "description", "type", "byteOrder", "frame", "checksum", "headerChecksum", "array", "conditions", "channels", "outOfRangePolicy", "missingChannelPolicy", "autoChannelLayout", "autoFrameLayout", "devicePreset", "recordingValueMode", "thinkGear", "serialBaudRate"}, error)) return false;
+    int serialBaudRate;
+    if (input.contains("serialBaudRate") && !integer(input, "serialBaudRate", 1, SerialBaudRates::Maximum, serialBaudRate, error))
+        return fail(error, QStringLiteral("串口波特率必须是 1–%1 范围内的整数，或选择 None。").arg(SerialBaudRates::Maximum));
     if (input.contains("recordingValueMode") && input.value("recordingValueMode") != QJsonValue("raw") && input.value("recordingValueMode") != QJsonValue("converted"))
         return fail(error, QStringLiteral("未知的录制保存数据类型，只支持 raw（原始数值）或 converted（换算后数值）"));
     if (input.contains("autoChannelLayout") && !input.value("autoChannelLayout").isBool()) return fail(error, QStringLiteral("autoChannelLayout 必须为布尔值"));
@@ -249,6 +277,72 @@ bool ProtocolProfileValidator::profile(const QJsonObject &input, ProtocolProfile
     result.insert("name", input.value("name").toString().trimmed());
     if (!result.contains("description")) result.insert("description", QString());
     const QString type = input.value("type").toString();
+    if (input.contains("missingChannelPolicy")) {
+        if (type != "text" && type != "binary") return fail(error, QStringLiteral("仅文本分隔和二进制协议支持通道不足处理"));
+        const auto policy = input.value("missingChannelPolicy");
+        if (policy != QJsonValue("nan-channel") && policy != QJsonValue("reject-frame"))
+            return fail(error, QStringLiteral("未知的通道不足处理方式"));
+    }
+    auto finish = [&] {
+        output = {result.value("id").toString(), revision, result.value("name").toString(),
+                  result.value("description").toString(), result};
+        return true;
+    };
+    if (type == "thinkgear") {
+        if (!keys(input, {"id", "revision", "name", "description", "type", "thinkGear", "channels", "recordingValueMode", "serialBaudRate"}, error)) return false;
+        QJsonObject settings;
+        if (!objectAt(input, "thinkGear", settings, error)
+            || !keys(settings, {"clock", "sampleRate", "baudRate", "applySettings"}, error)
+            || !finite(settings, "sampleRate", error)) return false;
+        const auto clock = settings.value("clock").toString();
+        const double sampleRate = settings.value("sampleRate").toDouble();
+        if ((clock != "raw16" && clock != "raw8" && clock != "metrics")
+            || sampleRate < 1.0 || sampleRate > 100000.0 || !settings.value("applySettings").isBool())
+            return fail(error, QStringLiteral("TGAM 输出模式、采样率（1–100000 Hz）或参数应用设置无效。"));
+        if (settings.contains("baudRate")) {
+            int legacyBaudRate;
+            if (!integer(settings, "baudRate", 1, SerialBaudRates::Maximum, legacyBaudRate, error)) return false;
+            // Older TGAM profiles used one switch for sample rate and baud rate.
+            if (!input.contains("serialBaudRate") && settings.value("applySettings").toBool())
+                result.insert("serialBaudRate", legacyBaudRate);
+            settings.remove("baudRate");
+            result.insert("thinkGear", settings);
+        }
+        if (!input.value("channels").isArray() || input.value("channels").toArray().size() > TgChannelCount)
+            return fail(error, QStringLiteral("TGAM 通道列表无效。"));
+        const auto &fields = thinkGearChannels();
+        std::array<QJsonObject, TgChannelCount> configured;
+        for (const auto &entry : input.value("channels").toArray()) {
+            auto channel = entry.toObject();
+            if (!keys(channel, {"id", "name", "unit", "enabled", "scale", "bias"}, error)) return false;
+            const int index = thinkGearChannelIndex(channel.value("id").toString());
+            if (index < 0 || !configured[index].isEmpty() || !channel.value("enabled").isBool())
+                return fail(error, QStringLiteral("TGAM 通道来源未知、重复或启用状态无效。"));
+            if (channel.value("name").isUndefined() || (channel.value("name").isString() && channel.value("name").toString().trimmed().isEmpty()))
+                channel.insert("name", QString::fromUtf8(fields[index].name));
+            if (!channel.contains("unit")) channel.insert("unit", QString::fromUtf8(fields[index].unit));
+            if (!channel.contains("scale")) channel.insert("scale", 1.0);
+            if (!channel.contains("bias")) channel.insert("bias", 0.0);
+            if (!text(channel, "name", 64, true, error) || !text(channel, "unit", 32, false, error)
+                || !finite(channel, "scale", error) || !finite(channel, "bias", error)) return false;
+            channel.insert("name", channel.value("name").toString().trimmed());
+            configured[index] = channel;
+        }
+        bool hasOutput = false;
+        QJsonArray normalized;
+        for (int i = 0; i < TgChannelCount; ++i) {
+            const auto &field = fields[i];
+            auto channel = configured[i];
+            if (channel.isEmpty()) channel = QJsonObject{{"id", QString::fromLatin1(field.id)}, {"name", QString::fromUtf8(field.name)},
+                {"unit", QString::fromUtf8(field.unit)}, {"enabled", false}, {"scale", 1.0}, {"bias", 0.0}};
+            hasOutput |= channel.value("enabled").toBool() && (i != TgRaw || clock != "metrics");
+            normalized.append(channel);
+        }
+        if (!hasOutput) return fail(error, QStringLiteral("请至少启用一个适用于当前 TGAM 输出模式的通道。"));
+        result.insert("channels", normalized);
+        return finish();
+    }
+    if (input.contains("thinkGear")) return fail(error, QStringLiteral("ThinkGear 设置仅用于 TGAM 协议。"));
     if (type != "text" && type != "binary" && type != "keyvalue") return fail(error, QStringLiteral("协议 type 必须是 text、binary 或 keyvalue"));
     if (input.contains("devicePreset")) {
         QJsonObject preset; int port;
@@ -517,10 +611,7 @@ bool ProtocolProfileValidator::profile(const QJsonObject &input, ProtocolProfile
         normalized.append(channel);
     }
     result.insert("channels", normalized);
-    ProtocolProfile profile;
-    profile.id = result.value("id").toString(); profile.revision = revision;
-    profile.name = result.value("name").toString(); profile.description = result.value("description").toString();
-    profile.definition = result; output = profile; return true;
+    return finish();
 }
 
 bool ProtocolProfileValidator::snapshot(const ProtocolSnapshot &input, ProtocolSnapshot &output, QString &error) {

@@ -65,6 +65,7 @@ QSharedPointer<OfflineWaveStore> MainWindow::filterOfflineStore(const QSharedPoi
 }
 void MainWindow::showImportAdvice(const QString &error) {
     QMessageBox message(this); message.setObjectName("offlineImportAdvice"); message.setWindowTitle(QStringLiteral("导入失败"));
+    message.setTextFormat(Qt::PlainText);
     message.setIcon(QMessageBox::Warning);
     message.setText(error + QStringLiteral("\n\n建议：\n• 完整加载或索引额度不足：前往「设置 → 系统设置 → 绘图显示 → 离线完整加载上限」，手动调大该值后重新导入。实际额度受可用内存保护限制。\n• 浏览缓存写入失败：在“数据存储”选择有足够空间且可写的本机缓存路径。\n• 文件格式或分卷错误：检查提示中的文件/行号，重新导出数据，或整理成独立文件。\n\n本次未替换当前波形，也不会修改原始文件。"));
     auto settings = message.addButton(QStringLiteral("绘图显示设置…"), QMessageBox::ActionRole);

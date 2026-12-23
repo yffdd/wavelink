@@ -3,6 +3,7 @@
 #include "../core/commandswitchconfig.h"
 #include "../core/commandpanelconfig.h"
 #include "../ui/statuspanelmodel.h"
+#include <QCoreApplication>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QSaveFile>
@@ -100,7 +101,13 @@ bool ProtocolConfigTransfer::read(const QString &path, QVariantMap &values, QStr
     if (settings.status() != QSettings::NoError || values.isEmpty()) return fail(error, "配置文件无效或为空");
     return true;
 }
-bool ProtocolConfigTransfer::exportFile(const QString &path, const ProtocolSnapshot &snapshot, const QString &commandPath, QString &error,const QString &requestedStatusPath) {
+bool ProtocolConfigTransfer::needsV016(const ProtocolSnapshot &snapshot) {
+    for (const auto &profile : snapshot.profiles)
+        if (profile.isThinkGear() || profile.serialBaudRate() > 0) return true;
+    return false;
+}
+bool ProtocolConfigTransfer::exportFile(const QString &path, const ProtocolSnapshot &snapshot, const QString &commandPath,
+                                        QString &error, const QString &requestedStatusPath) {
     const auto statusPath=statusFile(commandPath,requestedStatusPath);
     auto resolved = [](const QString &p) { const QFileInfo f(p); return f.exists() ? f.canonicalFilePath() : f.absoluteFilePath(); };
     const QStringList protectedPaths{ProtocolProfileStore::defaultPath(), ProtocolProfileStore::defaultPath() + ".bak", ProtocolProfileStore::defaultPath()+".lock", commandPath, commandPath + ".bak", commandPath+".lock", statusPath,statusPath+".bak",statusPath+".ui.ini",statusPath+".lock", journalPath(ProtocolProfileStore::defaultPath())};
@@ -125,6 +132,11 @@ bool ProtocolConfigTransfer::exportFile(const QString &path, const ProtocolSnaps
         }
         if (main.status() != QSettings::NoError || advanced.status() != QSettings::NoError || my.status() != QSettings::NoError) return fail(error, "现有配置读取失败，未导出不完整配置");
         dest.setValue("DataProtocols/json", QString::fromUtf8(protocols));
+        if (needsV016(snapshot)) {
+            const auto version = QCoreApplication::applicationVersion();
+            if (!version.isEmpty()) dest.setValue("DataProtocols/sourceVersion", version);
+            dest.setValue("DataProtocols/minimumAppVersion", "0.16");
+        }
         dest.setValue("StatusPanel/json",QString::fromUtf8(statusBytes));
         QSettings statusUi(statusPath+".ui.ini",QSettings::IniFormat);statusUi.sync();
         if(statusUi.status()!=QSettings::NoError)return fail(error,"状态面板窗口偏好读取失败");

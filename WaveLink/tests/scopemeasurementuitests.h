@@ -210,7 +210,7 @@ static int scopeMeasurementUiTests() {
     VERIFY(mode->currentIndex() == PlotMeasurementController::BothCursors && scopeNear(scopeValue(table, "deltaTime"), .6));
     VERIFY(choosePlotChannelAction(detached, "添加通道显示", firstName));
     VERIFY(choosePlotChannelAction(detached, "移除通道显示", secondName) && detached->graphCount() == 1);
-    VERIFY(until([&] { return scopeNear(separateScope->lastResult().frequency, 5); }));
+    VERIFY(until([&] { revealDetached(); return scopeNear(separateScope->lastResult().frequency, 5); }));
     for (auto theme : {ThemeManager::DarkTheme, ThemeManager::LightTheme}) {
         ThemeManager::applyTheme(qApp, theme);
         for (auto plot : {main, detached}) ThemeManager::setupPlotTheme(plot, theme);

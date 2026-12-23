@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "cachepath.h"
 #include "receiveconsolebuffer.h"
 #include <QTime>
 #include <QProcess>
@@ -55,34 +56,44 @@
 #include <QSaveFile>
 #include <algorithm>
 
+void MainWindow::setSerialBaudRate(int rate)
+{
+    const auto text = QString::number(rate);
+    comboBaudRate->setCurrentIndex(comboBaudRate->findText(text));
+    if (comboBaudRate->currentText() != text) comboBaudRate->setEditText(text);
+}
+
 void MainWindow::onRefreshPorts()
 {
-    if (isPortOpen) return;
-    QList<QSerialPortInfo> ports = QSerialPortInfo::availablePorts();
-    QStringList newPorts;
+    if (isPortOpen || m_connectionOperationPending) return;
+    const auto ports = QSerialPortInfo::availablePorts();
+    QStringList newPorts, newPortNames;
     for (const QSerialPortInfo &info : ports) {
         newPorts << info.portName() + " (" + info.description() + ")";
+        newPortNames << info.portName();
     }
-    QStringList currentPorts;
+    if (ports.isEmpty()) {
+        newPorts << QStringLiteral("未检测到串口设备");
+        newPortNames << QString();
+    }
+    QStringList currentPorts, currentPortNames;
     for (int i = 0; i < comboPorts->count(); ++i) {
         currentPorts << comboPorts->itemText(i);
+        currentPortNames << comboPorts->itemData(i).toString();
     }
-    if (currentPorts == newPorts) return;
-    QString currentSelection = comboPorts->currentText();
-    comboPorts->blockSignals(true);
-    comboPorts->clear();
-    for (const QSerialPortInfo &info : ports) {
-        comboPorts->addItem(info.portName() + " (" + info.description() + ")", info.portName());
+    if (currentPorts == newPorts && currentPortNames == newPortNames) return;
+    QString currentSelection = comboPorts->currentData().toString();
+    if (currentSelection.isEmpty())
+        currentSelection = QSettings("WaveLink", "AdvancedApp").value("Port").toString().split(' ').first();
+    {
+        const QSignalBlocker blocker(comboPorts);
+        comboPorts->clear();
+        for (int i = 0; i < newPorts.size(); ++i)
+            comboPorts->addItem(newPorts[i], newPortNames[i]);
+        const int selected = comboPorts->findData(currentSelection);
+        comboPorts->setCurrentIndex(selected >= 0 ? selected : 0);
     }
-    int idx = comboPorts->findText(currentSelection);
-    if (idx != -1) {
-        comboPorts->setCurrentIndex(idx);
-    }
-    comboPorts->blockSignals(false);
     emit comboPorts->currentTextChanged(comboPorts->currentText());
-    if (ports.isEmpty()) {
-        comboPorts->addItem(QString::fromUtf8("未检测到串口设备"));
-    }
 }
 void MainWindow::onInterfaceChanged(int row)
 {
@@ -102,6 +113,7 @@ void MainWindow::onInterfaceChanged(int row)
         setConnectionState(ConnectionState::Disconnected, index);
     }
     stackInterface->setCurrentIndex(index);
+    if (index == 0) onRefreshPorts();
     updateInterfaceStackHeight();
     if (!isPortOpen) {
         if (index == 0)
@@ -371,7 +383,7 @@ void MainWindow::handleNetworkConnectionAttemptFinished(bool success, const QStr
 void MainWindow::handleRecordingStartFinished(bool success, const QString &errorMsg)
 {
     if (success || !isRecording) return;
-    stopRecordingSafely(QStringLiteral("无法创建录制文件：\n%1").arg(errorMsg));
+    stopRecordingSafely(CachePath::writeError(QFileInfo(currentRecordFile).absolutePath(), errorMsg));
     currentRecordFile.clear();
 }
 
@@ -431,7 +443,8 @@ void MainWindow::finishConnectionOpen(int interfaceType)
     if (isRecording) {
         const QString baseDir = editCacheDir->text();
         QDir dir(QDir(baseDir).absoluteFilePath(QStringLiteral("WaveLink_Cache")));
-        if (!dir.exists()) dir.mkpath(QStringLiteral("."));
+        const auto pathError = CachePath::prepareRecording(baseDir);
+        if (!pathError.isEmpty()) { stopRecordingSafely(pathError); return; }
         currentRecordFile = dir.absoluteFilePath(
             QString("WaveLog_%1.csv").arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")));
         if (interfaceType == 0) {
@@ -461,6 +474,7 @@ void MainWindow::finishConnectionClosed(int interfaceType, bool clearPendingData
     m_serialSendCancelPending = false;
     m_serialFlowControl = 0;
     m_serialBreakActive = m_serialBreakPulse = m_serialBreakPending = m_serialBreakSupported = false;
+    m_serialBreakUnavailableDetail.clear();
     setConnectionState(ConnectionState::Disconnected, interfaceType);
     if (lblClientEndpoint) { lblClientEndpoint->clear(); lblClientEndpoint->hide(); updateInterfaceStackHeight(); }
     if (lblUdpEndpoint) { lblUdpEndpoint->clear(); lblUdpEndpoint->hide(); updateInterfaceStackHeight(); }
@@ -498,6 +512,10 @@ void MainWindow::finishConnectionClosed(int interfaceType, bool clearPendingData
     comboInterface->setEnabled(true);
     comboPorts->setEnabled(true);
     comboBaudRate->setEnabled(true);
+    if (interfaceType == 0 && m_applySerialBaudOnClose) {
+        m_applySerialBaudOnClose = false;
+        if (const int rate = m_appliedProfile.serialBaudRate()) setSerialBaudRate(rate);
+    }
     comboDataBits->setEnabled(true);
     comboParity->setEnabled(true);
     comboStopBits->setEnabled(true);
@@ -1032,12 +1050,21 @@ void MainWindow::updateSerialBreakControls()
     const bool serial = comboInterface && comboInterface->currentData().toInt() == 0;
     const bool ready = serial && connectionIsReady() && m_activeInterfaceType == 0;
     const bool sendingFile = fileSendTimer && fileSendTimer->isActive();
+    const bool unavailable = ready && !m_serialBreakUnavailableDetail.isEmpty();
     const QSignalBlocker blocker(chkSerialBreak);
     chkSerialBreak->setChecked(ready && m_serialBreakActive && !m_serialBreakPulse);
     chkSerialBreak->setEnabled(ready && m_serialBreakSupported && !m_serialBreakPending && !m_serialBreakPulse && !sendingFile && !m_serialSendCancelPending);
-    spinSerialBreakMs->setEnabled(!m_serialBreakPending && !m_serialBreakActive);
+    spinSerialBreakMs->setEnabled(!unavailable && !m_serialBreakPending && !m_serialBreakActive);
     btnSerialBreak->setText(m_serialBreakPending ? QStringLiteral("处理中…") : m_serialBreakActive ? QStringLiteral("释放") : QStringLiteral("发送"));
     btnSerialBreak->setEnabled(ready && m_serialBreakSupported && !m_serialBreakPending && !sendingFile && !m_serialSendCancelPending);
+    if (lblSerialBreakAvailability) {
+        lblSerialBreakAvailability->setToolTip(m_serialBreakUnavailableDetail);
+        const bool wasShown = !lblSerialBreakAvailability->isHidden();
+        if (wasShown != unavailable) {
+            lblSerialBreakAvailability->setVisible(unavailable);
+            if (serial) updateInterfaceStackHeight();
+        }
+    }
     if (serial) {
         const bool blocked = m_serialBreakActive || m_serialBreakPending || m_serialSendCancelPending;
         if (btnSend) btnSend->setEnabled(!blocked && !sendingFile);
@@ -1071,18 +1098,22 @@ void MainWindow::requestSerialBreak(bool enabled, int durationMs)
 void MainWindow::handleSerialBreakChanged(quint64 requestId, bool active, bool pulse, bool supported, const QString &warning)
 {
     if (requestId != m_serialOpenRequestId || !connectionIsReady() || m_activeInterfaceType != 0) return;
+    const bool manualRequest = m_serialBreakPending;
+    const bool wasActive = m_serialBreakActive;
     m_serialBreakPending = false;
     m_serialBreakActive = active;
     m_serialBreakPulse = pulse;
     m_serialBreakSupported = supported;
+    m_serialBreakUnavailableDetail = supported ? QString() : warning;
     updateSerialBreakControls();
-    statusBar()->showMessage(active
+    if (active || wasActive || manualRequest) statusBar()->showMessage(active
         ? (pulse ? QStringLiteral("Break 短时发送中，到时自动释放；普通发送暂时禁用。")
                  : QStringLiteral("Break 持续保持中；请取消“保持”或点击“释放”恢复普通发送。"))
         : QStringLiteral("Break 已结束或未开启，普通发送可用。"), active ? 0 : 5000);
     if (!warning.isEmpty()) {
         DebugLogger::instance().log(QString("串口 Break 提示: %1").arg(warning), "WARN");
-        showSerialControlWarning(QStringLiteral("串口 Break 控制提示"), QStringLiteral("端口：%1\n\n%2").arg(comboPorts->currentText(), warning));
+        if (manualRequest)
+            showSerialControlWarning(QStringLiteral("串口 Break 控制提示"), QStringLiteral("端口：%1\n\n%2").arg(comboPorts->currentText(), warning));
     }
 }
 

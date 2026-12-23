@@ -2,10 +2,12 @@
 #include "ProtocolParser.h"
 #include "ProtocolProfile.h"
 #include "ProtocolChecksum.h"
+#include "ThinkGearProtocol.h"
 #include <QRegularExpression>
 #include <QSet>
 #include <QMap>
 #include <QElapsedTimer>
+#include <QtNumeric>
 
 namespace DataProtocols {
 struct ProtocolParseStats {
@@ -23,6 +25,8 @@ public:
     int processData(const char *data, int size) override;
     void reset() override {
         endDatagram(false);
+        m_thinkGearLatest.fill(qQNaN());
+        m_thinkGearPacketSeen = false;
         m_stats = {};
     }
     void endDatagram(bool complete = true) override {
@@ -61,12 +65,16 @@ private:
         Failure &operator=(const QString &text) { message = text; offset = 0; nonTarget = false; return *this; }
     };
     int processText(const QByteArray &bytes);
+    int processThinkGear(const QByteArray &bytes);
+    void configureThinkGear(const ProtocolProfile &profile);
+    void publishThinkGear();
     int processBinary(const QByteArray &bytes);
     int processTailDelimitedFixed(const QByteArray &bytes);
     int processDelimitedArray(const QByteArray &bytes);
     // Zero: incomplete header; negative: invalid header/length; positive:
     // bounded candidate size (the body may still be incomplete).
     int binaryFrameSize(const char *frame, int available, Failure &error, bool &checksumFailure) const;
+    bool shortChecksumMatches(const char *frame, int size) const;
     int findCompleteBinaryFrame(const QByteArray &bytes, int start) const;
     bool decodeText(const QByteArray &line, QVector<double> &raw, QVector<double> &values, Failure &error) const;
     bool decodeKeyValue(const QByteArray &line, int offset, QVector<double> &raw, QVector<double> &values, Failure &error);
@@ -92,6 +100,8 @@ private:
     quint64 m_fixedTailDiscardedBytes = 0;
     const bool m_confirmLiveSync;
     int m_fixedTailValidStreak = 0;
+    int m_fixedTailSpan = 0;
+    QVector<int> m_shortFrameSizes;
     int m_minSize = 0, m_lengthOffset = 0, m_lengthWidth = 0, m_lengthUnit = 1, m_lengthAdjustment = 0;
     QVector<Field> m_fields;
     bool m_array = false;
@@ -111,12 +121,17 @@ private:
     ProtocolParseStats m_stats;
     QStringList m_channelNames;
     bool m_markRangeNaN = false;
+    bool m_padMissing = true;
     bool m_keyValue = false, m_unknownKeysIgnored = true, m_replaceDuplicateKeys = false;
     int m_groupTimeoutMs = 1000, m_receivedKeys = 0;
     QMap<QString, int> m_keyIndices;
     QVector<bool> m_keyReceived;
     QVector<double> m_groupRaw, m_groupValues;
     QElapsedTimer m_groupClock;
+    bool m_thinkGear = false, m_thinkGearPacketSeen = false;
+    quint8 m_thinkGearRawCode = 0;
+    QVector<int> m_thinkGearChannels;
+    std::array<double, TgChannelCount> m_thinkGearLatest{};
 };
 } // namespace DataProtocols
 

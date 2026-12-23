@@ -1,4 +1,5 @@
 #include "offlinewavestore.h"
+#include "cachepath.h"
 #include "filter.h"
 #include <QDir>
 #include <algorithm>
@@ -12,11 +13,15 @@ bool fail(QString &error, const QString &text) { error = text; return false; }
 OfflineWaveStore::OfflineWaveStore(const QString &directory, qint64 indexBudget)
     : m_baseDirectory(directory), m_directory(QDir(directory).absoluteFilePath("WaveLink_Browse_XXXXXX")), m_indexBudget(indexBudget) {}
 QSharedPointer<OfflineWaveStore> OfflineWaveStore::create(const QString &directory, qint64 indexBudget, QString &error) {
-    if (!QDir().mkpath(directory)) { error = "无法创建浏览缓存目录：" + directory; return {}; }
+    error = CachePath::directoryError(directory);
+    if (!error.isEmpty()) return {};
     QSharedPointer<OfflineWaveStore> store(new OfflineWaveStore(directory, indexBudget));
+    if (!store->m_directory.isValid()) {
+        error = CachePath::writeError(directory, store->m_directory.errorString()); return {};
+    }
     store->m_file.setFileName(store->m_directory.filePath("samples.bin"));
-    if (!store->m_directory.isValid() || !store->m_file.open(QIODevice::ReadWrite)) {
-        error = "无法创建大文件浏览缓存，请检查缓存路径、写入权限和磁盘空间：" + directory; return {};
+    if (!store->m_file.open(QIODevice::ReadWrite)) {
+        error = CachePath::writeError(directory, store->m_file.errorString()); return {};
     }
     return store;
 }

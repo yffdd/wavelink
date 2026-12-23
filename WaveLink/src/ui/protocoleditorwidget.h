@@ -4,10 +4,14 @@
 #include <QMap>
 #include <QStringList>
 class QComboBox;
+class QCheckBox;
+class QDoubleSpinBox;
+class QSpinBox;
 class QLineEdit;
 class QPlainTextEdit;
 class QTableWidget;
 class QFormLayout;
+class QVBoxLayout;
 class QLabel;
 
 class ProtocolEditorWidget : public QWidget {
@@ -18,6 +22,7 @@ public:
     bool profile(DataProtocols::ProtocolProfile &output, QString &error) const;
     bool isBinaryProtocol() const;
     bool isKeyValueProtocol() const;
+    bool isThinkGearProtocol() const;
     bool isDynamicArrayProtocol() const { return dynamicArray(); }
     static QJsonObject example(bool binary);
     static QJsonObject lengthExample();
@@ -33,6 +38,9 @@ private:
     void updateNameAppearance();
     QJsonObject definition() const;
     void updateType();
+    void createThinkGearEditor(QVBoxLayout *layout);
+    void loadThinkGearEditor(const QJsonObject &definition);
+    QJsonObject thinkGearDefinition(QJsonObject common) const;
     void updateBinaryControls();
     void updateArrayLayout();
     bool dynamicArray() const;
@@ -55,6 +63,7 @@ private:
     QMap<QString, QWidget *> m_controls;
     QJsonObject m_base;
     QComboBox *m_type = nullptr;
+    QComboBox *m_serialBaudRate = nullptr;
     QComboBox *m_headerPreset = nullptr, *m_tailPreset = nullptr;
     QLineEdit *m_name = nullptr;
     QPlainTextEdit *m_description = nullptr;
@@ -64,6 +73,11 @@ private:
     QFormLayout *m_textForm = nullptr;
     QVector<QPair<QWidget *, QWidget *>> m_textRows;
     QWidget *m_devicePresetRow = nullptr;
+    QWidget *m_genericChannels = nullptr, *m_thinkGearPage = nullptr;
+    QComboBox *m_thinkGearPreset = nullptr, *m_thinkGearClock = nullptr, *m_thinkGearRecording = nullptr;
+    QDoubleSpinBox *m_thinkGearRate = nullptr;
+    QCheckBox *m_thinkGearApply = nullptr;
+    QTableWidget *m_thinkGearFields = nullptr;
     // Keep widgets alive when inactive rows are taken out of the Qt 5 form.
     QVector<QPair<QWidget *, QWidget *>> m_binaryRows;
     QLabel *m_lengthSummary = nullptr, *m_checksumSummary = nullptr, *m_channelHint = nullptr;

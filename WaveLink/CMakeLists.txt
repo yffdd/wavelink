@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.14)
 
 # Normal builds use the version below. Release scripts may provide
 # -DWAVELINK_VERSION_OVERRIDE=x.y.z for a one-off manually versioned build.
-set(WAVELINK_DEFAULT_VERSION 0.15)
+set(WAVELINK_DEFAULT_VERSION 0.16)
 set(WAVELINK_VERSION_OVERRIDE "" CACHE STRING "Optional WaveLink version override")
 if(WAVELINK_VERSION_OVERRIDE)
     project(WaveLink VERSION "${WAVELINK_VERSION_OVERRIDE}" LANGUAGES CXX)
@@ -141,6 +141,8 @@ add_library(WaveLinkProtocols STATIC
     src/protocol/ProtocolParserFactory.cpp
     src/protocol/ProtocolParserFactory.h
     src/protocol/CustomProtocolParser.cpp
+    src/protocol/ThinkGearProtocol.cpp
+    src/protocol/ThinkGearProtocol.h
     src/protocol/CustomProtocolParser.h
 )
 target_link_libraries(WaveLinkProtocols PUBLIC Qt5::Core)
@@ -211,6 +213,8 @@ add_executable(WaveLink WIN32
     src/hardware/csvrecordingwriter.h
     src/hardware/wlrrecordingwriter.cpp
     src/hardware/wlrrecordingwriter.h
+    src/hardware/cachepath.cpp
+    src/hardware/cachepath.h
     src/hardware/offlinewavestore.cpp
     src/hardware/offlinewavestore.h
     src/hardware/plotframebuffer.h
@@ -284,7 +288,7 @@ endif()
 
 option(WAVELINK_BUILD_PROTOCOL_TESTS "Build protocol model, persistence and parser regression tests" OFF)
 if(WAVELINK_BUILD_PROTOCOL_TESTS)
-    add_executable(WaveLinkOfflineStoreTest tests/offlinewavestoretest.cpp src/hardware/offlinewavestore.cpp src/dsp/filter.cpp)
+    add_executable(WaveLinkOfflineStoreTest tests/offlinewavestoretest.cpp src/hardware/offlinewavestore.cpp src/hardware/cachepath.cpp src/dsp/filter.cpp)
     target_include_directories(WaveLinkOfflineStoreTest PRIVATE src/hardware src/dsp)
     target_link_libraries(WaveLinkOfflineStoreTest PRIVATE Qt5::Core)
     add_test(NAME WaveLinkOfflineStore COMMAND WaveLinkOfflineStoreTest)
@@ -330,6 +334,11 @@ if(WAVELINK_BUILD_PROTOCOL_TESTS)
     target_link_libraries(WaveLinkProtocolKeyValueTest PRIVATE WaveLinkProtocols)
     add_test(NAME WaveLinkProtocolKeyValue COMMAND WaveLinkProtocolKeyValueTest)
     set_tests_properties(WaveLinkProtocolKeyValue PROPERTIES TIMEOUT 45)
+    add_executable(WaveLinkThinkGearTest tests/thinkgearprotocoltest.cpp)
+    target_link_libraries(WaveLinkThinkGearTest PRIVATE WaveLinkProtocols)
+    add_test(NAME WaveLinkThinkGear COMMAND WaveLinkThinkGearTest)
+    add_test(NAME WaveLinkThinkGearUi COMMAND WaveLinkProtocolUiTest)
+    set_tests_properties(WaveLinkThinkGearUi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WAVELINK_THINKGEAR_UI_ONLY=1" TIMEOUT 45)
     add_executable(WaveLinkProtocolAdvancedTest tests/protocoladvancedtest.cpp)
     target_link_libraries(WaveLinkProtocolAdvancedTest PRIVATE WaveLinkProtocols)
     # Compile the exact C99 examples shown in the checksum help with this kit.
@@ -411,13 +420,23 @@ if(WAVELINK_BUILD_PROTOCOL_TESTS)
     target_compile_definitions(WaveLinkProtocolLiveUiTest PRIVATE QCUSTOMPLOT_USE_OPENGL WAVELINK_ENABLE_BLE=1 WAVELINK_VERSION="${PROJECT_VERSION}")
     set_target_properties(WaveLinkProtocolLiveUiTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/protocol-ui-test")
     add_test(NAME WaveLinkProtocolLiveUi COMMAND WaveLinkProtocolLiveUiTest)
+    add_test(NAME WaveLinkComboBoxUi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/combobox")
+    add_test(NAME WaveLinkComboBoxUiHiDpi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/combobox-hidpi")
+    set_tests_properties(WaveLinkComboBoxUi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WAVELINK_COMBOBOX_UI_ONLY=1" TIMEOUT 30)
+    set_tests_properties(WaveLinkComboBoxUiHiDpi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5;WAVELINK_COMBOBOX_UI_ONLY=1" TIMEOUT 30)
     add_test(NAME WaveLinkTcpServerUi COMMAND WaveLinkProtocolLiveUiTest)
     set_tests_properties(WaveLinkTcpServerUi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WAVELINK_TCP_SERVER_UI_ONLY=1" TIMEOUT 45)
+    add_test(NAME WaveLinkThinkGearLiveUi COMMAND WaveLinkProtocolLiveUiTest)
+    set_tests_properties(WaveLinkThinkGearLiveUi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WAVELINK_THINKGEAR_LIVE_UI_ONLY=1" TIMEOUT 45)
     add_test(NAME WaveLinkSpectrumLegendUi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/spectrum-legend")
     add_test(NAME WaveLinkSpectrumLegendUiHiDpi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/spectrum-legend-hidpi")
     set_tests_properties(WaveLinkSpectrumLegendUi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WAVELINK_SPECTRUM_LEGEND_UI_ONLY=1" TIMEOUT 45)
     set_tests_properties(WaveLinkSpectrumLegendUiHiDpi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5;WAVELINK_SPECTRUM_LEGEND_UI_ONLY=1" TIMEOUT 45)
     add_test(NAME WaveLinkScopeMeasurementUi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/scope")
+    add_test(NAME WaveLinkDevicePresetViewsUi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/device-preset-views")
+    add_test(NAME WaveLinkDevicePresetViewsUiHiDpi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/device-preset-views-hidpi")
+    set_tests_properties(WaveLinkDevicePresetViewsUi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WAVELINK_DEVICE_PRESET_VIEWS_UI_ONLY=1" TIMEOUT 45)
+    set_tests_properties(WaveLinkDevicePresetViewsUiHiDpi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5;WAVELINK_DEVICE_PRESET_VIEWS_UI_ONLY=1" TIMEOUT 45)
     add_test(NAME WaveLinkScopeMeasurementUiHiDpi COMMAND WaveLinkProtocolLiveUiTest "${CMAKE_CURRENT_BINARY_DIR}/artifacts/scope-hidpi")
     set_tests_properties(WaveLinkScopeMeasurementUi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;WAVELINK_SCOPE_MEASUREMENT_UI_ONLY=1" TIMEOUT 45)
     set_tests_properties(WaveLinkScopeMeasurementUiHiDpi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5;WAVELINK_SCOPE_MEASUREMENT_UI_ONLY=1" TIMEOUT 45)

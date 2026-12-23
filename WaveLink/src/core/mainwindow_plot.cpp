@@ -801,6 +801,7 @@ void MainWindow::handleChannelsUpdated(const QVector<double> &data)
     if (!isDemoActive && m_devicePresetViewsPending && m_appliedProtocol.kind == "custom") {
         m_devicePresetViewsPending = false;
         for (int i = 0; i < data.size(); ++i) moveChannelToNewPlot(i);
+        restoreDevicePresetViewLayout();
     }
 
     if (btnPausePlot && btnPausePlot->isChecked()) {
@@ -1303,6 +1304,21 @@ void MainWindow::moveDetachedPlot(QDockWidget *dock, int direction)
     innerMainWindow->resizeDocks(docks, heights, Qt::Vertical);
     innerMainWindow->layout()->activate();
     if (plotScrollArea) plotScrollArea->ensureWidgetVisible(dock, 0, 0);
+}
+
+void MainWindow::restoreDevicePresetViewLayout()
+{
+    if (m_devicePresetViewsPending || allPlots.size() < 2 || m_appliedProtocol.kind != "custom") return;
+    const auto preset = m_appliedProfile.definition.value("devicePreset").toObject();
+    if (!preset.value("enabled").toBool() || !preset.value("separateViews").toBool()) return;
+
+    // Saved dock placeholders can restore a horizontal arrangement even when
+    // newly created views were split vertically. Rebuild the preset's rows
+    // after both first-frame creation and restoration of the plot layout.
+    QList<QDockWidget *> docks;
+    for (const auto &context : allPlots) docks.append(context.dock);
+    stackPlotDocksVertically(innerMainWindow, docks);
+    equalizePlotHeights();
 }
 
 void MainWindow::moveChannelToNewPlot(int chIdx)

@@ -366,8 +366,11 @@ bool SerialHandler::initializeBreak(QString &warning, QSerialPort::SerialPortErr
     }
     // Startup/reconnection never restores an asserted Break, even if old
     // settings or an imported configuration contain a Break-enabled value.
-    warning = m_breakSupported ? QString() : QStringLiteral(
-        "驱动未确认 Break 控制，本次连接中已禁用此功能；软件不会自动开启 Break。\n%1").arg(detail);
+    warning.clear();
+    if (!m_breakSupported) {
+        warning = QStringLiteral("驱动未确认 Break 释放，本次连接的 Break 不可用。");
+        if (!detail.isEmpty()) warning += QStringLiteral("\n驱动返回：%1").arg(detail);
+    }
     return true;
 }
 

@@ -18,6 +18,7 @@ using namespace DataProtocols;
 namespace {
 QJsonObject parserRules(QJsonObject definition) {
     definition.remove("name"); definition.remove("description"); definition.remove("revision"); definition.remove("devicePreset");
+    definition.remove("serialBaudRate");
     definition.remove("autoChannelLayout"); // Editor linkage metadata, not wire decoding.
     definition.remove("autoFrameLayout");
     if (definition.value("recordingValueMode") == QJsonValue("raw")) definition.remove("recordingValueMode");
@@ -113,8 +114,8 @@ void MainWindow::updateProtocolControls() {
         QString text = "没有可用的自定义协议，请先在管理窗口新建或导入，再选择协议。";
         for (const auto &p : m_protocolStore->snapshot().profiles) if (p.id == comboCustomProfile->currentData().toString()) {
             const bool isText = p.definition.value("type") == QJsonValue("text");
-            text = QString("%1 · %2\n%3").arg(p.isKeyValue() ? "多通道键值帧" : isText ? "文本帧" : p.isDelimiterFramed() ? "二进制首尾分隔帧" : p.definition.value("frame").toObject().value("mode") == QJsonValue("length") ? "二进制长度字段帧" : "二进制定长帧")
-                .arg(isText ? QString("自动读取全部列") : p.isDynamicArray() ? QString("动态数组 · %1 · 自动读取通道").arg(p.definition.value("array").toObject().value("type").toString()) : QString("%1 通道").arg(p.definition.value("channels").toArray().size()))
+            text = QString("%1 · %2\n%3").arg(p.isThinkGear() ? "TGAM / ThinkGear" : p.isKeyValue() ? "多通道键值帧" : isText ? "文本帧" : p.isDelimiterFramed() ? "二进制首尾分隔帧" : p.definition.value("frame").toObject().value("mode") == QJsonValue("length") ? "二进制长度字段帧" : "二进制定长帧")
+                .arg(isText ? QString("自动读取全部列") : p.isDynamicArray() ? QString("动态数组 · %1 · 自动读取通道").arg(p.definition.value("array").toObject().value("type").toString()) : QString("%1 通道").arg(p.outputChannels().size()))
                 .arg(protocolUiMatchesApplied() ? "已应用到当前接口" : m_protocolAutoApplyDeferred ? "等待自动应用；录制、发送或连接操作结束后继续" : "协议尚未生效，请重新选择或检查协议设置");
             break;
         }
@@ -200,6 +201,11 @@ void MainWindow::requestProtocolApply() {
 void MainWindow::finishProtocolApply(quint64 request, bool success, const QString &error) {
     if (!m_protocolApplyPending || request != m_protocolRequest) return;
     m_protocolApplyPending = false;
+    const bool selectionChanged = !m_protocolReady || m_appliedProtocol.toJson() != m_pendingProtocol.toJson();
+    const bool devicePresetChanged = m_pendingProfile.definition.value("devicePreset") != m_appliedProfile.definition.value("devicePreset");
+    // Restoring a saved selection at startup keeps the user's last baud rate.
+    const bool applySerialBaud = success && m_protocolReady && m_protocolApplyInterface == 0 &&
+        (selectionChanged || m_protocolAppliedInterface != 0);
     if (success) {
         m_appliedProtocol = m_pendingProtocol; m_appliedProfile = m_pendingProfile; m_protocolReady = true;
         const auto preset = m_appliedProfile.definition.value("devicePreset").toObject();
@@ -239,9 +245,22 @@ void MainWindow::finishProtocolApply(quint64 request, bool success, const QStrin
         restoreProtocolUi(); requestProtocolApply(); return;
     }
     const auto preset = m_appliedProfile.definition.value("devicePreset").toObject();
-    if (success && m_appliedProtocol.kind == "custom" && preset.value("enabled").toBool() && !isPortOpen) {
+    if (success && (selectionChanged || devicePresetChanged) && preset.value("enabled").toBool() && !isPortOpen) {
         spinServerPort->setValue(preset.value("port").toInt(4970));
         if (m_protocolAppliedInterface != 2) comboInterface->setCurrentIndex(comboInterface->findData(2));
+    }
+    if (applySerialBaud && comboInterface->currentData().toInt() == 0) {
+        const int rate = m_appliedProfile.serialBaudRate();
+        m_applySerialBaudOnClose = rate > 0 && isPortOpen;
+        if (m_applySerialBaudOnClose)
+            statusBar()->showMessage(QStringLiteral("关闭串口后将应用协议波特率 %1。").arg(rate), 5000);
+        else if (rate > 0)
+            setSerialBaudRate(rate);
+    }
+    if (success && m_appliedProfile.isThinkGear() && !isPortOpen) {
+        const auto settings = m_appliedProfile.definition.value("thinkGear").toObject();
+        if (settings.value("applySettings").toBool())
+            spinFs->setValue(settings.value("sampleRate").toDouble());
     }
 }
 void MainWindow::clearProtocolPlots() {

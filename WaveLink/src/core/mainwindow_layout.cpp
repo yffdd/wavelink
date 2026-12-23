@@ -680,6 +680,7 @@ void MainWindow::setDataTransceiveMode(bool enabled, bool restoringSavedLayout)
         if (!normalState.isEmpty()) restoreState(normalState);
         if (innerMainWindow && !normalInnerState.isEmpty()) {
             innerMainWindow->restoreState(normalInnerState);
+            restoreDevicePresetViewLayout();
         }
         if (consoleSplitter && !m_normalConsoleSplitterState.isEmpty()) {
             consoleSplitter->restoreState(m_normalConsoleSplitterState);

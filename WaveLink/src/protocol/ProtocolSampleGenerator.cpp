@@ -65,7 +65,9 @@ bool ProtocolSampleGenerator::generate(const ProtocolProfile &input, QByteArray 
         }
     }
     QByteArray bytes;
-    if (profile.isKeyValue()) {
+    if (profile.isThinkGear()) {
+        bytes = thinkGearSample(definition.value("thinkGear").toObject().value("clock").toString());
+    } else if (profile.isKeyValue()) {
         QByteArray ending; ProtocolProfileValidator::parseHex(frame.value("terminatorHex").toString(), ending);
         for (int i = 0; i < fields.size(); ++i) {
             const auto field = fields[i].toObject(); double raw;
@@ -155,7 +157,7 @@ bool ProtocolSampleGenerator::generate(const ProtocolProfile &input, QByteArray 
             bytes.replace(offset, calculator.width(), stored(calculator.calculate(bytes.constData() + start, count), calculator.width(), field.value("byteOrder") == QJsonValue("big")));
         }
     }
-    if (!profile.isKeyValue() && bytes.size() > frame.value("maxFrameBytes").toInt()) { error = "生成样例超过最大帧长，请调整规则。"; return false; }
+    if (!profile.isKeyValue() && !profile.isThinkGear() && bytes.size() > frame.value("maxFrameBytes").toInt()) { error = "生成样例超过最大帧长，请调整规则。"; return false; }
     // Conditions can constrain payload bytes or conflict with CRC/length.
     // Validate through the real parser and do not claim arbitrary rules are
     // solvable. No generated invalid frame silently replaces the user's input.

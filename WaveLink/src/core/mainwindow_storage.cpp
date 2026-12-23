@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "cachepath.h"
 #include "updatemanager.h"
 #include "recordingchannelnames.h"
 #include "waveimportbudget.h"
@@ -65,6 +66,19 @@
 #include <limits>
 
 namespace {
+void showCacheError(MainWindow *window, const QString &details)
+{
+    QMessageBox message(QMessageBox::Warning, QStringLiteral("缓存路径不可用"), details, QMessageBox::Cancel, window);
+    message.setTextFormat(Qt::PlainText);
+    message.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    auto choose = message.addButton(QStringLiteral("重新选择缓存路径…"), QMessageBox::ActionRole);
+    message.button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
+    message.setDefaultButton(QMessageBox::Cancel);
+    message.exec();
+    if (message.clickedButton() == choose)
+        window->findChild<QPushButton *>("btnSelectCacheDir")->click();
+}
+
 class RecordingSaveDialog final : public QDialog {
 public:
     using QDialog::QDialog;
@@ -138,7 +152,9 @@ void MainWindow::writeDemoLogData(const QVector<double> &data)
 
 bool MainWindow::hasEnoughDiskSpaceForRecording(QString *details) const
 {
-    const QString cachePath = QDir(editCacheDir->text()).absoluteFilePath(QStringLiteral("WaveLink_Cache"));
+    const QString cachePath = isRecording && !currentRecordFile.isEmpty()
+        ? QFileInfo(currentRecordFile).absolutePath()
+        : QDir(editCacheDir->text()).absoluteFilePath(QStringLiteral("WaveLink_Cache"));
     QStorageInfo storage(cachePath);
     if (!storage.isValid() || !storage.isReady()) {
         // File creation will still provide a concrete error. Do not show a
@@ -154,7 +170,7 @@ bool MainWindow::hasEnoughDiskSpaceForRecording(QString *details) const
             "缓存文件夹：\n%1\n\n"
             "磁盘可用空间：%2 MB\n"
             "安全空间要求：%3 MB（采用当前磁盘缓存上限）\n\n"
-            "请释放磁盘空间或选择其他缓存路径后再录制。")
+            "请释放磁盘空间，或在「数据存储 → 缓存路径」选择空间充足的磁盘后再录制。")
             .arg(QDir::toNativeSeparators(cachePath))
             .arg(available / (1024.0 * 1024.0), 0, 'f', 2)
             .arg(spinCacheLimit->value());
@@ -164,6 +180,7 @@ bool MainWindow::hasEnoughDiskSpaceForRecording(QString *details) const
 
 void MainWindow::recoverInterruptedRecordings()
 {
+    if (!CachePath::directoryError(editCacheDir->text()).isEmpty()) return;
     const QString cachePath = QDir(editCacheDir->text()).absoluteFilePath(QStringLiteral("WaveLink_Cache"));
     QStringList errors;
     QStringList recovered = CsvRecordingWriter::recoverInterruptedFiles(cachePath, errors);
@@ -372,7 +389,12 @@ void MainWindow::onClearCache()
         QMessageBox::warning(this, QString::fromUtf8("警告"), QString::fromUtf8("当前正在录制数据！\n请先停止录制（建议同时保存重要数据）后再清空缓存。"));
         return;
     }
+    const auto pathError = CachePath::directoryError(editCacheDir->text());
+    if (!pathError.isEmpty()) { showCacheError(this, pathError); return; }
     QDir dir(QDir(editCacheDir->text()).absoluteFilePath("WaveLink_Cache"));
+    if (QFileInfo(dir.absolutePath()).isFile()) {
+        showCacheError(this, CachePath::directoryError(dir.absolutePath())); return;
+    }
     const QFileInfoList list = dir.entryInfoList(QDir::Files | QDir::Hidden | QDir::System);
     if (!dir.exists() || list.isEmpty()) {
         QMessageBox::information(this, "清空缓存", "缓存文件夹中没有需要清理的文件，未做任何修改。"); return;
@@ -453,7 +475,15 @@ void MainWindow::onToggleRecord()
                                  QStringLiteral("请先开启连接，再开始录制数据。"));
             return;
         }
-        if (!prepareCacheForRecording()) return;
+        const QString baseDir = editCacheDir->text();
+        const auto pathError = CachePath::prepareRecording(baseDir);
+        if (!pathError.isEmpty()) { showCacheError(this, pathError); return; }
+        if (!prepareCacheForRecording() || editCacheDir->text() != baseDir) return;
+        QString diskWarning;
+        if (!hasEnoughDiskSpaceForRecording(&diskWarning)) {
+            showCacheError(this, diskWarning);
+            return;
+        }
         // Modal dialogs process events; the device may disconnect meanwhile.
         if (!hasActiveConnection()) {
             QMessageBox::warning(this, QStringLiteral("无法开始录制"),
@@ -471,26 +501,7 @@ void MainWindow::onToggleRecord()
 
         const bool isDemoActive = (demoTimer && demoTimer->isActive());
         if (isPortOpen || isDemoActive) {
-            const QString baseDir = editCacheDir->text();
             QDir dir(QDir(baseDir).absoluteFilePath("WaveLink_Cache"));
-            if ((!dir.exists() && !dir.mkpath(".")) || !dir.exists()) {
-                isRecording = false;
-                if (comboRecordingMode) comboRecordingMode->setEnabled(true);
-                btnToggleRecord->setText(QStringLiteral("开始录制"));
-                btnToggleRecord->setStyleSheet(QString());
-                QMessageBox::critical(this, QStringLiteral("录制失败"),
-                                      QStringLiteral("无法创建缓存目录：\n%1").arg(dir.absolutePath()));
-                return;
-            }
-            QString diskWarning;
-            if (!hasEnoughDiskSpaceForRecording(&diskWarning)) {
-                isRecording = false;
-                if (comboRecordingMode) comboRecordingMode->setEnabled(true);
-                btnToggleRecord->setText(QStringLiteral("开始录制"));
-                btnToggleRecord->setStyleSheet(QString());
-                QMessageBox::critical(this, QStringLiteral("磁盘空间不足"), diskWarning);
-                return;
-            }
             const QString extension = comboRecordingMode && comboRecordingMode->currentIndex() == 1
                 ? QStringLiteral("wlr") : QStringLiteral("csv");
             currentRecordFile = dir.absoluteFilePath(
@@ -533,8 +544,7 @@ void MainWindow::onToggleRecord()
                     btnToggleRecord->setText(QStringLiteral("开始录制"));
                     btnToggleRecord->setStyleSheet(QString());
                     currentRecordFile.clear();
-                    QMessageBox::critical(this, QStringLiteral("录制失败"),
-                                          QStringLiteral("无法创建录制文件：\n%1").arg(error));
+                    showCacheError(this, CachePath::writeError(dir.absolutePath(), error));
                     return;
                 }
             }
@@ -557,7 +567,13 @@ void MainWindow::onExportData()
         QMessageBox::warning(this, QString::fromUtf8("警告"), QString::fromUtf8("当前正在录制或完成文件收尾，请等待录制完全停止后再保存。"));
         return;
     }
-    if (currentRecordFile.isEmpty() || !QFile::exists(currentRecordFile)) {
+    if (!currentRecordFile.isEmpty() && !QFile::exists(currentRecordFile)) {
+        const auto reason = CachePath::directoryError(QFileInfo(currentRecordFile).absolutePath());
+        QMessageBox::warning(this, "无法保存录制数据", QStringLiteral("找不到原录制文件：\n%1\n\n%2\n请重新连接原磁盘或恢复原文件后重试。更改缓存路径不会移动已有录制。")
+            .arg(QDir::toNativeSeparators(currentRecordFile), reason.isEmpty() ? QStringLiteral("文件可能已被移动或删除。") : reason));
+        return;
+    }
+    if (currentRecordFile.isEmpty()) {
         QMessageBox::warning(this, QString::fromUtf8("提示"), QString::fromUtf8("当前没有可保存的录制数据，请先进行录制。"));
         return;
     }

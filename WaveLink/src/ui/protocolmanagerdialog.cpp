@@ -124,11 +124,12 @@ const QVector<UsageSection> &usageSections() {
         {"快速开始", QString::fromUtf8(R"(
             <p class='lead'>把设备的原始报文转换成数值通道，用于波形、分析和录制。</p>
             <table class='card' width='100%' cellpadding='12'><tr><td><b>新增协议 → 配置帧与通道 → 生成并测试样例 → 保存 → 主界面选择</b></td></tr></table>
-            <h3>五种协议，按设备报文选择</h3>
+            <h3>按设备报文选择协议</h3>
             <ul><li><b>文本分隔：</b>例如 <code>DATA:1,2\r\n</code>，按结束符组帧、按分隔符读取数值列。</li>
             <li><b>二进制固定长度：</b>每帧总字节数相同，按通道类型和偏移读取。</li>
             <li><b>二进制长度字段：</b>长度字段决定每帧长度；默认动态数组，也可选择固定字段。</li><li><b>二进制首尾分隔：</b>用帧头和/或帧尾分隔动态数组；默认 JustFloat 式，无长度字段。</li>
-            <li><b>多通道键值：</b>每行一个键和值，所有配置通道收到后组成一帧。可从通用模板或 CBF/IR/RED 设备模板创建。</li></ul>
+            <li><b>多通道键值：</b>每行一个键和值，所有配置通道收到后组成一帧。可从通用模板或 CBF/IR/RED 设备模板创建。</li>
+            <li><b>TGAM / ThinkGear：</b>解析 ThinkGear 原始波形和指标。可按设备选择预设、编辑采样率与串口波特率，以及勾选并命名通道。</li></ul>
             <h3>草稿与保存</h3>
             <p>新增协议立即选中，名称随编辑变化。点击<b>保存协议</b>或按 <b>Ctrl+S</b> 才会写入协议库。当前编辑项的测试使用未保存草稿；导出使用已保存版本。</p>
             <p>离开有修改的协议时，可选择保存、放弃或取消。放弃新草稿会移除该项；放弃已有协议的修改会恢复保存版本。</p>
@@ -162,17 +163,17 @@ const QVector<UsageSection> &usageSections() {
             <h3>数据区与通道自动关联</h3><p>新建固定长度协议默认开启联动。新增、删除、移动通道或改变类型后，按真实类型宽度重算连续偏移，并更新数据区大小和帧长。例如 int16（2）+ float32（4），下一通道偏移为 6。</p>
             <p>增大数据区时，未配置的完整 4 字节补为 float32 通道；不足 4 字节视为保留字节。缩小时删除无法完整容纳的通道前会询问确认。特殊空隙可关闭联动、手动设置偏移。</p>
             <h3>固定字节条件</h3><p>用于筛选命令码、消息类型等。例如<b>完整帧</b>偏移 2 必须为 <code>01</code>。最多 16 项，全部匹配才接受；不需要筛选可留空，不代替校验。</p>
-            <h3>分帧与错位恢复</h3><p>有帧头时按帧头与总帧长验证，有帧尾时也检查帧尾。仅帧尾且无数据校验时，按配置长度检查帧尾位置，长度不符的片段会被丢弃。若接收从半帧或杂字节开始，可能需要先跳过起点不明的首段。可使用帧头和数据校验提高错位恢复的可靠性。</p>
+            <h3>分帧与错位恢复</h3><p>固定字段只允许从末尾省略完整通道。短帧需要匹配帧尾或下一帧头，串口分包不会触发补齐。仅有帧尾且无校验时，实时接收需连续 3 帧长度一致并通过检查才开始输出。通道数经常变化时，建议使用长度字段并启用数据校验。</p>
             <p>仅帧尾、无校验的定长协议在实时接收时，连续通过 3 帧才确认同步，从第 3 帧开始绘图和录制。坏帧或重连后重新确认。单帧样例可在此窗口核对格式。</p>
             <p class='muted'>HEX 字段只接受 0–9、A–F 和分隔空白，小写自动大写。若数据可能包含与边界完全相同的字节组合，建议同时配置帧头、帧尾及校验，降低误判风险；没有校验的协议无法绝对区分伪装成合法帧的错误数据。</p>
         )")},
         {"长度字段与动态数组", QString::fromUtf8(R"(
             <p class='lead'>发送多少个完整数值，就读取多少路；不依赖一次串口读取或 BLE 通知的大小。</p>
             <table class='card' width='100%' cellpadding='12'><tr><td><b>默认：</b>AA55 + uint16 数据区字节数 + N 个 float32 + 0D0A<br>小端、无校验、自动布局。默认总帧长 <b>T = 6 + N × 4</b>。</td></tr></table>
-            <h3>动态数组（默认）</h3><p>统一选择数组数值类型；每帧数据区必须由完整数值组成。通道表只覆盖指定序号的名称、单位、换算和范围，不限制实际通道数。未配置项使用 Ch1、Ch2…，系数 1、偏移 0、无单位。</p>
+            <h3>动态数组（默认）</h3><p>每帧至少包含一个完整数值。预期路数取“最少通道数”和从序号 0 开始连续配置的路数中较大者。跳号配置只覆盖对应通道。未配置项使用 Ch1、Ch2…，系数 1、偏移 0、无单位。</p>
             <p>默认允许 1–256 路，最大帧长 4096 字节。可调整通道上下限和帧长上限；软件单帧硬上限为 65536 字节。混合类型请选择<b>固定字段（按通道表提取）</b>。</p>
             <h3>长度字段含义</h3><ul><li><b>数据区字节数：</b>系统加上帧头、长度、保留、校验和帧尾开销。</li><li><b>整帧字节数：</b>长度值就是 T。</li><li><b>通道数量：</b>仅动态数组；系统乘以数组类型宽度再加开销。</li></ul>
-            <p>无需填写长度修正。固定字段模式以“最小总帧长 − 固定数据区大小”计算开销，多出的附加字节参与校验，但不增加通道。最小、最大总帧长是接收允许范围，不是每帧固定长度。</p>
+            <p>无需填写长度修正。固定字段模式以“最小总帧长 − 固定数据区大小”计算开销，多出的附加字节参与校验，但不增加通道。选择补 NaN 时，允许按实际路数缩短数据区，保留原有头尾开销。动态数组手动设定的额外最小帧长限制仍有效。</p>
             <p>自动布局按<b>帧头 → 长度 → 头部保留 → 帧头校验 → 数据 → 尾部保留 → 数据校验 → 帧尾</b>排列。关闭后可手动设置数据区及长度字段位置，校验范围和长度修正仍由系统统一处理。</p>
             <p class='muted'>长度字段类型必须有帧头和长度字段；帧尾可空，填写时必须在实际帧末匹配。合法半包保留等待，无接收超时猜测；如果后方出现通过长度、边界、条件、校验和数值验证的完整帧，则跳过前方错位或不完整帧并恢复同步。单独出现标记字节不会触发切帧。建议开启帧头校验保护长度、数据校验保护整帧；无校验时，数据中完整嵌入另一段合法报文仍可能产生歧义。</p>
         )")},
@@ -180,6 +181,7 @@ const QVector<UsageSection> &usageSections() {
             <p class='lead'>把原始数值转换成有名称、有单位的分析通道。</p>
             <table class='card' width='100%' cellpadding='12'><tr><td><b>换算值 = 原始值 × 系数 + 换算偏移</b><br>新建通道默认 ChN、系数 1、偏移 0；名称留空保存时补默认名。单位仅用于显示。</td></tr></table>
             <h3>备注与数值输入</h3><p>通道表末尾的<b>备注</b>默认为空，可输入中英文、数字和符号，单行最多 1024 个字符；随协议保存、复制及独立/全局配置导入导出，不参与解析和数值换算。单位仍可自由输入。数据偏移、文本列号、数组序号只接受非负整数；系数、换算偏移及最小/最大值支持有限浮点数、负数和科学计数法，小数点使用英文句点，不接受中文。系数和换算偏移不可留空；键值协议的通道键仍支持文本。</p>
+            <h3>通道不足处理</h3><p>文本分隔、二进制协议默认保留已收到的通道，缺少的通道在波形和录制中记为 NaN。例如配置 10 路、实收前 5 路时，第 6–10 路显示断点。选择“拒绝整帧”则跳过本帧。文本空列、无效值、半个二进制数值和校验错误仍会拒绝整帧。</p>
             <h3>最小值与最大值</h3><p>检查<b>换算后的数值</b>，包含边界，留空则不限制；不是波形 Y 轴范围。可选择拒绝整帧，或仅把超限通道标记为 NaN、保留其他通道。</p>
             <p>新建二进制、多通道键值协议默认 NaN 模式，文本分隔协议默认拒绝整帧。NaN 模式排在第一项，拒绝整帧排在第二项。设备发送的 NaN 表示缺失采样点，保留在原始和换算结果中，继续解析同帧其他通道。无穷大（Inf）、换算溢出、无效文本、帧结构或校验错误会拒绝整帧。</p>
             <h3>选择录制保存的数值</h3><p>通道表上方的<b>录制保存数据类型</b>对每个协议独立保存，并随协议及全局配置导入导出。<b>原始数值（默认）</b>保存系数、偏移及超限 NaN 替代前的真实读数；<b>换算后数值</b>保存“原始值 × 系数 + 换算偏移”，超限通道按设置保存为 NaN。未配置通道始终按系数 1、偏移 0 保留原值。两者都不包含界面数字滤波，适用于 CSV 和 WLR；格式/校验错误及拒绝整帧模式仍不生成录制帧。原始值是按类型和大小端解码的数值，不是报文字节抓包。</p>
@@ -292,7 +294,8 @@ const QVector<ProtocolKind> &protocolKinds() {
         {ProtocolEditorWidget::protocolTypeNames().at(1), "每帧总字节数固定，按偏移和数据类型读取字段。", "protocolMenuNewBinary", 1},
         {ProtocolEditorWidget::protocolTypeNames().at(2), "长度字段分帧，动态数组自动读取全部通道，也可选择固定字段。", "protocolMenuNewLength", 2},
         {ProtocolEditorWidget::protocolTypeNames().at(4), "按帧头和/或帧尾分隔动态数组，不需要长度字段，两者不能同时为空。仅帧头需等待下一个帧头；默认 JustFloat 小端。数据内不能包含分隔标记。", "protocolMenuNewDelimited", 4},
-        {ProtocolEditorWidget::protocolTypeNames().at(3), "每行一个键和值，所有配置通道收到后组成一帧。支持数字/文本键，也可从 CBF/IR/RED 设备模板创建。", "protocolMenuNewKeyValue", 3}};
+        {ProtocolEditorWidget::protocolTypeNames().at(3), "每行一个键和值，所有配置通道收到后组成一帧。支持数字/文本键，也可从 CBF/IR/RED 设备模板创建。", "protocolMenuNewKeyValue", 3},
+        {ProtocolEditorWidget::protocolTypeNames().at(5), "按 ThinkGear 规范校验并解析原始脑波、信号质量和频带功率。可按设备选择预设、采样率及输出通道。", "protocolMenuNewThinkGear", 5}};
     return kinds;
 }
 int ask(QWidget *parent, const QString &title, const QString &text, bool draft, const QStringList &names = {}) {
@@ -702,14 +705,18 @@ void ProtocolManagerDialog::selectRow(int row) {
     refreshPreviewProtocols(true);
 }
 void ProtocolManagerDialog::newProfile(int type, bool cbfTemplate) {
+    const bool thinkGear = type == 5;
     const bool keyValue = type == 3, delimiterFramed = type == 4, binary = type == 1 || type == 2 || delimiterFramed, variable = type == 2 || delimiterFramed;
     if (!leaveDraft() || !m_store.ready()) return;
     if (m_store.snapshot().profiles.size() >= 128) { report("无法新增协议", "协议库已达到 128 个协议的上限，请先删除不再需要的协议。"); return; }
     stopPreview(); ProtocolProfile p; QString error;
-    auto d = keyValue ? ProtocolProfileValidator::keyValueTemplate(cbfTemplate) : delimiterFramed ? ProtocolEditorWidget::delimitedArrayExample() : variable ? ProtocolEditorWidget::dynamicArrayExample() : ProtocolEditorWidget::example(binary);
+    auto d = thinkGear ? ProtocolProfileValidator::thinkGearTemplate() :
+        keyValue ? ProtocolProfileValidator::keyValueTemplate(cbfTemplate) :
+        delimiterFramed ? ProtocolEditorWidget::delimitedArrayExample() :
+        variable ? ProtocolEditorWidget::dynamicArrayExample() : ProtocolEditorWidget::example(binary);
     if (keyValue) d.insert("id", QUuid::createUuid().toString(QUuid::WithoutBraces));
     auto channels = d.value("channels").toArray();
-    for (int i = 0; i < channels.size(); ++i) {
+    for (int i = 0; !thinkGear && i < channels.size(); ++i) {
         auto channel = channels[i].toObject(); if (!cbfTemplate) channel.insert("name", QStringLiteral("Ch%1").arg(i + 1));
         channel.insert("scale", 1); channel.insert("bias", 0); if (!cbfTemplate) channel.insert("unit", ""); channels[i] = channel;
     }
@@ -723,7 +730,8 @@ void ProtocolManagerDialog::newProfile(int type, bool cbfTemplate) {
         if (!variable) d.insert("description", "默认无校验、无缩放。样例 HEX：AA 55 E6 09 33 33 53 40 0D 0A（原始值 2534、约 3.3）。");
     }
     d.insert("channels", channels); // Only new defaults change, never existing/imported names.
-    d.insert("name", keyValue ? cbfTemplate ? "CBF/IR/RED" : "多通道键值协议" : delimiterFramed ? "二进制首尾分隔协议" : variable ? "二进制长度字段帧协议" : binary ? "二进制固定长度帧协议" : "文本分隔协议");
+    if (!thinkGear)
+        d.insert("name", keyValue ? cbfTemplate ? "CBF/IR/RED" : "多通道键值协议" : delimiterFramed ? "二进制首尾分隔协议" : variable ? "二进制长度字段帧协议" : binary ? "二进制固定长度帧协议" : "文本分隔协议");
     QString base = d.value("name").toString(), name = base; int suffix = 0;
     auto exists = [&](const QString &name) { for (const auto &p : m_store.snapshot().profiles) if (p.name == name) return true; return false; };
     while (exists(name)) name = base + QStringLiteral("_%1").arg(++suffix); d.insert("name", name);
@@ -807,9 +815,9 @@ bool ProtocolManagerDialog::binarySampleProtocol() const {
     const auto id = m_previewProtocol->currentData().toString();
     // Formatting must work even while an unrelated draft field is invalid.
     // Follow the right-hand test selection, not always the middle editor.
-    if (!id.isEmpty() && id == m_currentId && m_editor->isEnabled()) return m_editor->isBinaryProtocol();
+    if (!id.isEmpty() && id == m_currentId && m_editor->isEnabled()) return m_editor->isBinaryProtocol() || m_editor->isThinkGearProtocol();
     for (const auto &profile : m_store.snapshot().profiles)
-        if (profile.id == id) return profile.definition.value("type") == QJsonValue("binary");
+        if (profile.id == id) return profile.isThinkGear() || profile.definition.value("type") == QJsonValue("binary");
     return false;
 }
 void ProtocolManagerDialog::syncSampleProtocol() {
@@ -818,7 +826,7 @@ void ProtocolManagerDialog::syncSampleProtocol() {
         kind = m_editor->findChild<QComboBox *>("protocolType")->currentData().toString();
         if (kind == "length") kind += m_editor->isDynamicArrayProtocol() ? ".array" : ".fields";
     } else for (const auto &p : m_store.snapshot().profiles) if (p.id == id) {
-        kind = p.isKeyValue() ? "keyvalue" : p.definition.value("type") == QJsonValue("text") ? "text" : p.definition.value("frame").toObject().value("mode").toString();
+        kind = p.isThinkGear() ? "thinkgear" : p.isKeyValue() ? "keyvalue" : p.definition.value("type") == QJsonValue("text") ? "text" : p.definition.value("frame").toObject().value("mode").toString();
         if (kind == "length") kind += p.isDynamicArray() ? ".array" : ".fields";
         break;
     }
@@ -855,7 +863,7 @@ void ProtocolManagerDialog::generateSample() {
     m_generateSample->setFocus(Qt::OtherFocusReason); ProtocolProfile profile; QByteArray bytes; QString error;
     if (!previewProfile(profile, error) || !ProtocolSampleGenerator::generate(profile, bytes, error, profile.isDynamicArray() ? m_arrayCount->value() : 0)) { report("无法生成测试样例", error); return; }
     stopPreview(); m_results->setRowCount(0); m_diagnostics->clear();
-    m_input->setPlainText(ProtocolSampleEdit::displayBytes(bytes, m_inputRepresentation == 1, m_spaceHex->isChecked(), profile.definition.value("type") == QJsonValue("binary")));
+    m_input->setPlainText(ProtocolSampleEdit::displayBytes(bytes, m_inputRepresentation == 1, m_spaceHex->isChecked(), profile.isThinkGear() || profile.definition.value("type") == QJsonValue("binary")));
     m_stats->setText(QString("已为“%1”生成一帧 %2 字节样例，并通过当前规则验证。可点击“解析测试”；不会向设备发送，也不证明真实设备协议正确。").arg(profile.name).arg(bytes.size()));
 }
 void ProtocolManagerDialog::startPreview() {
@@ -897,7 +905,7 @@ void ProtocolManagerDialog::startPreview() {
                 if (col == 3 || col == 4) item->setToolTip("完整精度：" + QString::number(col == 3 ? raw[i] : values[i], 'g', 17)
                     + (channel.value("type") == QJsonValue("float32") ? "\nfloat32 字段按原始有效精度简洁展示；实际解析和录制数值未舍入。" : QString()));
                 if ((col == 3 || col == 4) && std::isnan(raw[i])) {
-                    item->setToolTip("设备发送了 NaN。此通道保留缺失采样点，同帧其他通道继续解析。");
+                    item->setToolTip(m_testProfile.isThinkGear() ? "此字段缺失或不可用，保留为空值。" : "设备发送了 NaN，或本帧缺少该通道。此处保留缺失采样点，同帧其他通道继续解析。");
                 } else if (col == 4 && std::isnan(values[i])) {
                     item->setToolTip("换算结果超出此通道的最小/最大范围，已标记为 NaN。此帧其他通道仍保留，可在左侧查看原始数值。");
                 }

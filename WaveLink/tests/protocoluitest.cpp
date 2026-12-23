@@ -27,6 +27,7 @@
 #include <QPixmap>
 #include <QFontDatabase>
 #include <QSpinBox>
+#include <QDoubleSpinBox>
 #include <QSplitter>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -119,7 +120,7 @@ static bool createProtocol(ProtocolManagerDialog &manager, int index, bool accep
     QObject::connect(&driver, &QTimer::timeout, &driver, [&] {
         for (auto widget : QApplication::topLevelWidgets()) if (widget->objectName() == "protocolNewDialog") {
             auto type = widget->findChild<QComboBox *>("protocolNewType");
-            chosen = type && type->count() == 5 && type->itemText(0) == "文本分隔类型协议" && type->itemText(1) == "二进制固定长度类型协议" && type->itemText(2) == "二进制长度字段类型协议" && type->itemText(3) == "二进制首尾分隔类型协议" && type->itemText(4) == "多通道键值协议";
+            chosen = type && type->count() == 6 && type->itemText(0) == "文本分隔类型协议" && type->itemText(1) == "二进制固定长度类型协议" && type->itemText(2) == "二进制长度字段类型协议" && type->itemText(3) == "二进制首尾分隔类型协议" && type->itemText(4) == "多通道键值协议" && type->itemText(5) == "TGAM / ThinkGear";
             if (chosen) type->setCurrentIndex(type->findData(index));
             if (chosen && index == 3) {
                 auto templates = widget->findChild<QComboBox *>("protocolNewTemplate"); chosen = templates && templates->isVisible();
@@ -129,6 +130,48 @@ static bool createProtocol(ProtocolManagerDialog &manager, int index, bool accep
         }
     });
     driver.start(0); manager.findChild<QPushButton *>(buttonName)->click(); return chosen;
+}
+static int thinkGearUiTests(const QString &path) {
+    ProtocolManagerDialog manager(path);
+    manager.show();
+    VERIFY(createProtocol(manager, 5));
+    auto editor = manager.findChild<ProtocolEditorWidget *>();
+    auto fields = manager.findChild<QTableWidget *>("protocolThinkGearFields");
+    auto preset = manager.findChild<QComboBox *>("protocolThinkGearPreset");
+    auto rate = manager.findChild<QDoubleSpinBox *>("protocolThinkGearRate");
+    auto baud = manager.findChild<QComboBox *>("protocolSerialBaudRate");
+    VERIFY(editor && editor->isThinkGearProtocol() && fields && fields->isVisible() && preset && rate && baud);
+    VERIFY(baud->isEditable() && baud->currentText() == "None" && baud->itemText(0) == "None");
+    for (int row = 0; row < fields->rowCount(); ++row)
+        VERIFY(fields->item(row, 0)->checkState() == Qt::Checked);
+    VERIFY(!manager.findChild<QTableWidget *>("protocolFields")->isVisibleTo(editor));
+    VERIFY(manager.findChild<QComboBox *>("protocolInputMode")->currentIndex() == 1);
+    VERIFY(QMetaObject::invokeMethod(preset, "activated", Q_ARG(int, preset->findData("metrics"))));
+    VERIFY(rate->value() == 1 && baud->currentText() == "9600" && fields->isRowHidden(0));
+    fields->item(1, 2)->setText("接触质量");
+    fields->item(2, 0)->setCheckState(Qt::Unchecked);
+    rate->setValue(2);
+    manager.findChild<QPushButton *>("protocolGenerateSample")->click();
+    auto test = manager.findChild<QPushButton *>("protocolTest");
+    test->click();
+    VERIFY(until([&] { return test->isEnabled(); }));
+    auto results = manager.findChild<QTableWidget *>("protocolResults");
+    VERIFY(results->rowCount() == fields->rowCount() - 2 && results->item(0, 1)->text() == "接触质量");
+    manager.findChild<QPushButton *>("protocolSave")->click();
+    ProtocolProfileStore store(path);
+    QString error;
+    VERIFY(store.load(error) && store.snapshot().profiles.size() == 1);
+    const auto saved = store.snapshot().profiles.first();
+    const auto names = saved.outputChannelNames();
+    VERIFY(saved.isThinkGear() && names.size() == fields->rowCount() - 2
+        && names.first() == "接触质量" && names[1] == "放松度" && !names.contains("专注度"));
+    VERIFY(saved.definition.value("thinkGear").toObject().value("sampleRate").toDouble() == 2 && saved.serialBaudRate() == 9600);
+    ProtocolManagerDialog reopened(path);
+    reopened.show();
+    auto reopenedEditor = reopened.findChild<ProtocolEditorWidget *>();
+    ProtocolProfile profile;
+    VERIFY(reopenedEditor->isThinkGearProtocol() && reopenedEditor->profile(profile, error) && profile.definition == saved.definition);
+    return 0;
 }
 static int delimitedUiTests(const QString &path, const QString &artifacts) {
     QString error; ProtocolManagerDialog manager(path); manager.resize(1500, 980); manager.show();
@@ -309,6 +352,8 @@ int main(int argc, char **argv) {
     const int fontId = QFontDatabase::addApplicationFont("C:/Windows/Fonts/msyh.ttc");
     if (fontId >= 0) app.setFont(QFont(QFontDatabase::applicationFontFamilies(fontId).value(0), 9));
     QTemporaryDir temporary; VERIFY(temporary.isValid()); QString error;
+    VERIFY(thinkGearUiTests(temporary.filePath("thinkgear.json")) == 0);
+    if (qEnvironmentVariableIsSet("WAVELINK_THINKGEAR_UI_ONLY")) return 0;
     {
         ProtocolSampleEdit input; input.show(); input.setFocus(); input.setHexMode(true);
         auto key = [&input](int code, const QString &text = QString(), Qt::KeyboardModifiers modifiers = Qt::NoModifier) { QKeyEvent event(QEvent::KeyPress, code, modifiers, text); QApplication::sendEvent(&input, &event); };
@@ -485,8 +530,9 @@ int main(int argc, char **argv) {
         VERIFY(arrays.profile(roundTrip, error) && roundTrip.definition == saved.definition);
     }
     auto editorType = editor.findChild<QComboBox *>("protocolType");
-    VERIFY(editorType && editorType->count() == 5);
-    for (int i = 0; i < 5; ++i) VERIFY(editorType->itemText(i) == ProtocolEditorWidget::protocolTypeNames()[i]);
+    const auto protocolTypes = ProtocolEditorWidget::protocolTypeNames();
+    VERIFY(editorType && editorType->count() == protocolTypes.size());
+    for (int i = 0; i < protocolTypes.size(); ++i) VERIFY(editorType->itemText(i) == protocolTypes[i]);
     VERIFY(!editor.findChild<QComboBox *>("protocol_frameMode"));
     auto basicForm = qobject_cast<QFormLayout *>(editor.findChild<QLineEdit *>("protocolName")->parentWidget()->layout());
     auto titleField = editor.findChild<QLineEdit *>("protocolName");
@@ -502,13 +548,21 @@ int main(int argc, char **argv) {
     basicForm->getWidgetPosition(editorType, &typeRow, &role);
     basicForm->getWidgetPosition(editor.findChild<QPlainTextEdit *>("protocolDescription"), &descriptionRow, &role);
     VERIFY(nameRow < typeRow && typeRow < descriptionRow);
+    auto serialBaud = editor.findChild<QComboBox *>("protocolSerialBaudRate");
+    auto baudHint = editor.findChild<QLabel *>("protocolSerialBaudRateHint");
+    VERIFY(serialBaud && serialBaud->isEditable() && serialBaud->currentText() == "None" && serialBaud->itemText(0) == "None");
+    VERIFY(baudHint && baudHint->text().contains("串口") && baudHint->text().contains("None"));
+    int baudRow, baudHintRow;
+    basicForm->getWidgetPosition(serialBaud, &baudRow, &role);
+    basicForm->getWidgetPosition(baudHint, &baudHintRow, &role);
+    VERIFY(baudRow > descriptionRow && baudHintRow == baudRow + 1);
     // Hover help must be attached to the captions themselves, including
     // inactive binary/CRC rows kept outside the compact form layout.
     const auto captions = editor.findChildren<QLabel *>(); int explained = 0;
     for (auto caption : captions) if (caption->objectName().startsWith("protocol_label_")) {
         VERIFY(!caption->toolTip().isEmpty()); ++explained;
     }
-    VERIFY(explained == 48);
+    VERIFY(explained == 55);
     auto textForm = qobject_cast<QFormLayout *>(editor.findChild<QLineEdit *>("protocol_prefix")->parentWidget()->layout());
     int previousRow = -1;
     for (auto key : {"prefix", "suffix", "delimiterMode", "delimiter", "terminatorHex"}) {
@@ -523,6 +577,15 @@ int main(int argc, char **argv) {
         ProtocolProfile source, roundTrip;
         VERIFY(ProtocolProfileValidator::profile(ProtocolEditorWidget::example(binary), source, error));
         editor.setProfile(source); VERIFY(editor.profile(roundTrip, error));
+        VERIFY(!roundTrip.definition.contains("serialBaudRate"));
+        serialBaud->setEditText("250000");
+        VERIFY(editor.profile(roundTrip, error) && roundTrip.serialBaudRate() == 250000);
+        editor.setProfile(roundTrip);
+        VERIFY(serialBaud->currentText() == "250000" && serialBaud->findText("250000") < 0);
+        serialBaud->setEditText("10000001");
+        VERIFY(!editor.profile(roundTrip, error) && error.contains("串口波特率"));
+        serialBaud->setCurrentIndex(0);
+        VERIFY(editor.profile(roundTrip, error) && !roundTrip.definition.contains("serialBaudRate"));
         VERIFY(editorType->currentIndex() == (binary ? 1 : 0));
         VERIFY(roundTrip.definition == source.definition);
     }
@@ -922,6 +985,7 @@ int main(int argc, char **argv) {
     VERIFY(dialog.findChild<QComboBox *>("protocol_algorithm")->currentData() == QJsonValue("none").toVariant());
     VERIFY(draftFields->item(0, 6)->text() == "1" && draftFields->item(1, 6)->text() == "1");
     VERIFY(dialog.findChild<QComboBox *>("protocol_outOfRangePolicy")->currentData().toString() == "nan-channel");
+    VERIFY(dialog.findChild<QComboBox *>("protocol_missingChannelPolicy")->currentData().toString() == "nan-channel");
     VERIFY(dialog.findChild<QCheckBox *>("protocol_autoChannelLayout")->isChecked());
     ProtocolProfileStore unsavedStore(path); VERIFY(unsavedStore.load(error) && unsavedStore.snapshot().profiles.isEmpty());
     auto liveName = dialog.findChild<QLineEdit *>("protocolName"); const QString initialDraftName = liveName->text();
@@ -1398,6 +1462,9 @@ int main(int argc, char **argv) {
     VERIFY(rangePolicy->itemData(0).toString() == "nan-channel" && rangePolicy->itemData(1).toString() == "reject-frame");
     VERIFY(rangePolicy->itemText(0).contains("NaN") && rangePolicy->itemText(1) == "拒绝整帧");
     rangePolicy->setCurrentIndex(rangePolicy->findData("nan-channel"));
+    auto shortage = rangeDialog.findChild<QComboBox *>("protocol_missingChannelPolicy");
+    VERIFY(shortage && shortage->currentData().toString() == "nan-channel" && shortage->itemText(1) == "拒绝整帧");
+    shortage->setCurrentIndex(1);
     rangeDialog.findChild<QPlainTextEdit *>("protocolSample")->setPlainText("DATA:2,3\\r\\nDATA:1,4\\r\\nDATA:NaN,5\\r\\n");
     auto rangeTest = rangeDialog.findChild<QPushButton *>("protocolTest"); rangeTest->click(); VERIFY(until([&] { return rangeTest->isEnabled(); }));
     auto rangeResults = rangeDialog.findChild<QTableWidget *>("protocolResults");
@@ -1409,6 +1476,9 @@ int main(int argc, char **argv) {
     rangeDialog.findChild<QPushButton *>("protocolSave")->click();
     ProtocolProfileStore rangeStore(temporary.filePath("range-policy.json")); VERIFY(rangeStore.load(error));
     VERIFY(rangeStore.snapshot().profiles[0].definition["outOfRangePolicy"] == QJsonValue("nan-channel"));
+    VERIFY(rangeStore.snapshot().profiles[0].definition["missingChannelPolicy"] == QJsonValue("reject-frame"));
+    ProtocolEditorWidget restoredPolicy; restoredPolicy.setProfile(rangeStore.snapshot().profiles[0]);
+    VERIFY(restoredPolicy.findChild<QComboBox *>("protocol_missingChannelPolicy")->currentIndex() == 1);
     rangeDialog.resize(1440, 860); QCoreApplication::processEvents();
     if (argc > 1) rangeDialog.grab().save(QString::fromLocal8Bit(argv[1]) + "/protocol-nan-policy.png");
     for (int i = 0; i < 30; ++i) rangeDialog.findChild<QPushButton *>("protocolAddField")->click();
@@ -1429,6 +1499,7 @@ int main(int argc, char **argv) {
     auto keyEditor = keys.findChild<ProtocolEditorWidget *>(); auto keyFields = keys.findChild<QTableWidget *>("protocolFields");
     VERIFY(keyEditor->isKeyValueProtocol() && !keyEditor->isBinaryProtocol() && keyFields->rowCount() == 3);
     auto keyPolicy = keys.findChild<QComboBox *>("protocol_outOfRangePolicy");
+    VERIFY(keys.findChild<QComboBox *>("protocol_missingChannelPolicy")->isHidden());
     VERIFY(keyPolicy->currentIndex() == 0 && keyPolicy->currentData().toString() == "nan-channel");
     VERIFY(keys.findChild<QPlainTextEdit *>("protocolDescription")->toPlainText().startsWith("样例：0:0\\r\\n1:1\\r\\n2:2\\r\\n"));
     VERIFY(keyFields->horizontalHeaderItem(3)->text() == "通道键" && keyFields->isColumnHidden(4) && keyFields->isColumnHidden(5));
@@ -1486,8 +1557,10 @@ int main(int argc, char **argv) {
             auto menu = manager.findChild<QMenu *>("protocolListMenu");
             auto create = menu ? menu->findChild<QMenu *>("protocolMenuNew") : nullptr;
             auto templates = create ? create->findChild<QMenu *>("protocolMenuNewTemplates") : nullptr;
+            auto thinkGear = create ? create->findChild<QAction *>("protocolMenuNewThinkGear") : nullptr;
             auto cbf = templates ? templates->findChild<QAction *>("protocolMenuNewCbf") : nullptr;
-            nestedTemplate = create && templates && cbf && create->actions().size() == 6 && create->actions().last()->menu() == templates
+            nestedTemplate = create && templates && cbf && create->actions().size() == 7 && create->actions().last()->menu() == templates
+                && thinkGear && thinkGear->isEnabled() && thinkGear->text() == "TGAM / ThinkGear"
                 && templates->title() == "新增模板协议" && templates->actions().size() == 1 && templates->actions().first() == cbf
                 && cbf->isEnabled() && cbf->text() == "CBF/IR/RED 设备模板";
             if (nestedTemplate) cbf->trigger(); if (menu) menu->close();

@@ -46,6 +46,26 @@ int main(int argc, char **argv) {
     const auto good = QByteArray::fromHex("AA55E60933335340E80D0A");
     VERIFY(run(binary(), good.repeated(3), 4096, r) && r.stats.validFrames == 3);
     VERIFY(run(text(), "DATA:1,2\r\nDATA:3,4\r\n", 4096, r) && r.stats.validFrames == 2);
+    auto ten = text(); QJsonArray tenColumns = ten["channels"].toArray();
+    for (int i = 2; i < 10; ++i)
+        tenColumns.append(QJsonObject{{"id", QString("c%1").arg(i)}, {"column", i}});
+    ten.insert("channels", tenColumns);
+    auto strict = ten; strict.insert("missingChannelPolicy", "reject-frame");
+    const QByteArray five("DATA:5,4,3,2,1\r\n"), full("DATA:1,2,3,4,5,6,7,8,9,10\r\n");
+    for (int chunk : {1, 0, 4096}) {
+        VERIFY(run(ten, full + five + full, chunk, r) && r.stats.validFrames == 3 && r.stats.outOfRangeValues == 0);
+        VERIFY(r.raw[1].size() == 10 && r.converted[1].size() == 10 && r.raw[1][0] == 5);
+        VERIFY(r.converted[1].mid(0, 5) == QVector<double>({9, 4, 3, 2, 1}) && r.converted[2][9] == 10);
+        for (int i = 5; i < 10; ++i) VERIFY(std::isnan(r.raw[1][i]) && std::isnan(r.converted[1][i]));
+        VERIFY(run(strict, five + full, chunk, r) && r.stats.validFrames == 1 && r.stats.rejectedFrames == 1);
+        const auto small = QByteArray::fromHex("AA55E609EF0D0A");
+        VERIFY(run(binary(), small + good, chunk, r) && r.stats.validFrames == 2 && r.raw[0][0] == 2534);
+        VERIFY(std::isnan(r.converted[0][1]) && std::isnan(r.raw[0][1]));
+        VERIFY(run(binary(), QByteArray::fromHex("AA55E60900000D0A") + good, chunk, r) && r.stats.validFrames == 1);
+    }
+    auto invalidPolicy = text(); invalidPolicy.insert("missingChannelPolicy", "drop-channel");
+    ProtocolProfile invalidProfile; QString missingError;
+    VERIFY(!ProtocolProfileValidator::profile(invalidPolicy, invalidProfile, missingError));
     VERIFY(run(text(), "DATA:NaN,+nAn,-NAN\r\n", 1, r) && r.stats.validFrames == 1 && r.stats.outOfRangeValues == 0);
     VERIFY(r.raw[0].size() == 3 && r.converted[0].size() == 3);
     for (int i = 0; i < 3; ++i) VERIFY(std::isnan(r.raw[0][i]) && std::isnan(r.converted[0][i]));
@@ -179,7 +199,8 @@ int main(int argc, char **argv) {
         VERIFY(r.raw[0][0] == 10 && std::isnan(r.converted[0][0]) && r.converted[0].mid(1) == QVector<double>({2, 3, 4}));
         VERIFY(r.converted[1][0] == 3 && r.converted[2][0] == 0 && r.converted[3][0] == 10); // Inclusive, post-conversion boundaries.
         VERIFY(run(bounded, "DATA:nan,2\r\nDATA:Inf,3\r\nDATA:1e999,4\r\nDATA:bad,5\r\nDATA:2\r\nDATA:2,5\r\n", chunk, r));
-        VERIFY(r.stats.validFrames == 2 && r.stats.rejectedFrames == 4 && r.stats.outOfRangeValues == 0);
+        VERIFY(r.stats.validFrames == 3 && r.stats.rejectedFrames == 3 && r.stats.outOfRangeValues == 0);
+        VERIFY(r.converted[1][0] == 3 && std::isnan(r.converted[1][1]));
         VERIFY(std::isnan(r.raw[0][0]) && std::isnan(r.converted[0][0]) && r.converted[0][1] == 2);
     }
     auto overflow = bounded; boundedField.insert("scale", 1e308); boundedFields[0] = boundedField; overflow.insert("channels", boundedFields);

@@ -73,10 +73,11 @@ static int testSerialBreak(QApplication &app)
         auto hold = window.findChild<QCheckBox *>("chkSerialBreak");
         auto duration = window.findChild<QSpinBox *>("spinSerialBreakMs");
         auto pulse = window.findChild<QPushButton *>("btnSerialBreak");
+        auto availability = window.findChild<QLabel *>("lblSerialBreakAvailability");
         auto send = window.findChild<QPushButton *>("btnSend");
         auto file = window.findChild<QPushButton *>("btnSendFile");
         auto group = window.findChild<QGroupBox *>("groupDeviceConnection");
-        VERIFY(interfaces && ports && open && hold && duration && pulse && send && file && group);
+        VERIFY(interfaces && ports && open && hold && duration && pulse && availability && send && file && group);
         VERIFY(!hold->isChecked() && !hold->isEnabled() && !pulse->isEnabled() && duration->value() == 250);
         VERIFY(hold->toolTip().contains(QStringLiteral("默认释放")) && duration->toolTip() == pulse->toolTip());
         VERIFY(hold->mapTo(group, QPoint()).y() > window.findChild<QCheckBox *>("chkDtr")->mapTo(group, QPoint()).y());
@@ -132,6 +133,7 @@ static int testSerialBreak(QApplication &app)
         VERIFY(QMetaObject::invokeMethod(handler, [&] { handler->breakEnableError = QSerialPort::UnsupportedOperationError; }, Qt::BlockingQueuedConnection));
         hold->click(); VERIFY(until([&] { return warnings == 1 && send->isEnabled(); }));
         VERIFY(!hold->isChecked() && !hold->isEnabled() && !pulse->isEnabled() && !handler->breakLineState);
+        VERIFY(availability->isVisible() && availability->text().contains(QStringLiteral("普通收发可用")));
         VERIFY(open->text().contains(QStringLiteral("关闭串口")) && copyable);
         open->click();
         VERIFY(QMetaObject::invokeMethod(handler, [&] { handler->breakEnableError = QSerialPort::NoError; }, Qt::BlockingQueuedConnection));
@@ -140,6 +142,21 @@ static int testSerialBreak(QApplication &app)
         VERIFY(QMetaObject::invokeMethod(handler, [&] { handler->breakReleaseError = QSerialPort::UnknownError; }, Qt::BlockingQueuedConnection));
         pulse->click(); VERIFY(until([&] { return fatal == 1 && interfaces->isEnabled(); }));
         VERIFY(!hold->isChecked() && !hold->isEnabled() && copyable);
+
+        // A USB serial device may refuse Break release during open while data transfer works.
+        const int assertionsBeforeUnsupportedOpen = handler->breakAssertions;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            open->click();
+            VERIFY(until([&] { return availability->isVisible() || warnings > 1; }));
+            VERIFY(warnings == 1 && fatal == 1 && availability->isVisible() && !availability->toolTip().isEmpty());
+            VERIFY(!hold->isChecked() && !hold->isEnabled() && !duration->isEnabled() && !pulse->isEnabled() && send->isEnabled());
+            const auto bytesBefore = handler->getTxCount();
+            VERIFY(QMetaObject::invokeMethod(&window, "sendPanelData", Q_ARG(QByteArray, QByteArray("ok")), Q_ARG(bool, false)));
+            VERIFY(until([&] { return handler->getTxCount() == bytesBefore + 2; }));
+            open->click();
+            VERIFY(until([&] { return !availability->isVisible() && interfaces->isEnabled(); }));
+        }
+        VERIFY(handler->breakAssertions == assertionsBeforeUnsupportedOpen);
         dialogs.stop();
         VERIFY(QMetaObject::invokeMethod(handler, [&] { handler->breakReleaseError = QSerialPort::NoError; }, Qt::BlockingQueuedConnection));
         interfaces->setCurrentIndex(interfaces->findData(3)); VERIFY(until([&] { return open->isEnabled(); })); open->click();
@@ -154,6 +171,7 @@ static int testSerialBreak(QApplication &app)
         ThemeManager::applyTheme(&app, ThemeManager::DarkTheme);
         VERIFY(until([&] { return open->isEnabled(); }));
         open->click(); VERIFY(until([&] { return hold->isEnabled(); }));
+        VERIFY(!availability->isVisible() && !hold->isChecked() && duration->isEnabled());
         hold->click(); VERIFY(until([&] { return pulse->text() == QStringLiteral("释放"); }));
         window.close(); VERIFY(until([&] { return !handler->breakLineState.load(); }));
     }
@@ -309,6 +327,7 @@ int main(int argc, char **argv)
     QString profileError; VERIFY(BleProfileStore(config).saveTemplate("Fake UART fixture", fakeProfile, false, profileError));
     config.sync(); VERIFY(registry.containsApplicationSettings());
     VERIFY(testSerialBreak(app) == 0);
+    if (qEnvironmentVariableIsSet("WAVELINK_SERIAL_BREAK_UI_ONLY")) return 0;
     VERIFY(testHardwareFlow(app, settingsDirectory.path()) == 0);
     MainWindow window;
     window.show(); app.processEvents();

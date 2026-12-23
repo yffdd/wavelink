@@ -22,6 +22,7 @@
 #include <QToolButton>
 #include <QToolBar>
 #include <QComboBox>
+#include <QSerialPortInfo>
 #include <QCheckBox>
 #include <QLabel>
 #include <QListWidget>
@@ -875,7 +876,7 @@ static int networkUiTests(const QString &directory, OffscreenMessages &messages)
         VERIFY(record->text().contains("停止录制"));
         QDir cache(recordingFolder + "/WaveLink_Cache");
         VERIFY(peerClient.write("10,20\n") == 6);
-        VERIFY(until([&] { return cache.entryList({"*.wlr.part"}, QDir::Files).size() == 1; }));
+        VERIFY(until([&] { return receive->toPlainText().contains("10,20") && cache.entryList({"*.wlr.part"}, QDir::Files).size() == 1; }));
         peerClient.abort();
         VERIFY(until([&] { return status->text().contains("等待设备连接") && !periodic->isEnabled(); }));
         auto notice = window.findChild<QDialog *>("tcpServerPeerNotice");
@@ -1205,6 +1206,23 @@ static int interfaceHintsUiTests(OffscreenMessages &messages) {
         auto demoProtocolInfo = host.findChild<QPushButton *>("btnDemoProtocolInfo");
         auto open = host.findChild<QPushButton *>("btnOpenClose");
         auto baudRate = host.findChild<QComboBox *>("comboBaudRate");
+        auto portList = host.findChild<QComboBox *>("comboPorts");
+        VERIFY(portList && until([&] { return open->isEnabled(); }));
+        const auto availablePorts = QSerialPortInfo::availablePorts();
+        const auto savedPort = advanced.value("Port");
+        portList->clear();
+        VERIFY(QMetaObject::invokeMethod(&host, "onRefreshPorts"));
+        if (availablePorts.isEmpty()) {
+            VERIFY(portList->count() == 1 && portList->currentText() == "未检测到串口设备"
+                && portList->currentData().toString().isEmpty() && advanced.value("Port") == savedPort);
+        } else {
+            VERIFY(portList->count() == availablePorts.size() && portList->findText("未检测到串口设备") < 0);
+            for (const auto &port : availablePorts) VERIFY(portList->findData(port.portName()) >= 0);
+        }
+        int refreshSignals = 0;
+        const auto refreshConnection = QObject::connect(portList, &QComboBox::currentTextChanged, [&] { ++refreshSignals; });
+        VERIFY(QMetaObject::invokeMethod(&host, "onRefreshPorts") && refreshSignals == 0);
+        QObject::disconnect(refreshConnection);
         VERIFY(baudRate && baudRate->currentText() == (saved == 5 ? "460800" : "230400"));
         const int newRate = baudRate->findText("230400");
         VERIFY(newRate > 0 && baudRate->itemText(newRate - 1) == "115200" && baudRate->itemText(newRate + 1) == "460800");
@@ -1480,6 +1498,33 @@ static int recordingShapeUiTests(OffscreenMessages &messages) {
     VERIFY(record->text() == "开始录制" && !record->icon().isNull());
     const auto recordIcon = record->icon().cacheKey();
     auto packet = [](int channels) { QStringList fields; for (int i = 0; i < channels; ++i) fields << QString::number(i + 1); return "DATA:" + fields.join(',').toUtf8() + "\r\n"; };
+    auto cachePath = window.findChild<QLineEdit *>("editCacheDir");
+    auto mainPlot = window.findChild<QDockWidget *>("PlotDock_主视图")->findChild<QCustomPlot *>();
+    QCheckBox *clearBefore = nullptr;
+    for (auto check : window.findChildren<QCheckBox *>()) if (check->text() == "录前清空") clearBefore = check;
+    VERIFY(cachePath && mainPlot && clearBefore && feed(worker, port, packet(12)));
+    VERIFY(until([&] { return mainPlot->graphCount() == 12 && mainPlot->graph(0)->dataCount() > 0; }));
+    clearBefore->setChecked(true);
+    const auto rejected = [&](const QString &path, const QString &reason) {
+        cachePath->setText(path); messages.lastTitle.clear(); record->click();
+        return messages.lastTitle == "缓存路径不可用" && messages.lastText.contains(reason)
+            && messages.lastText.contains("数据存储 → 缓存路径") && messages.lastText.contains(QDir::toNativeSeparators(path))
+            && mode->isEnabled() && record->text() == "开始录制" && mainPlot->graph(0)->dataCount() > 0;
+    };
+    VERIFY(rejected("", "未填写"));
+    VERIFY(rejected("relative-cache", "完整路径"));
+    VERIFY(rejected(directory.filePath("不存在"), "文件夹不存在"));
+    VERIFY(!QFileInfo::exists(directory.filePath("不存在")));
+    QFile conflict(directory.filePath("WaveLink_Cache"));
+    VERIFY(conflict.open(QIODevice::WriteOnly) && conflict.write("keep") == 4); conflict.close();
+    VERIFY(rejected(conflict.fileName(), "指向文件") && rejected(directory.path(), "同名文件"));
+    VERIFY(conflict.size() == 4 && conflict.remove());
+#ifdef Q_OS_WIN
+    for (int i = 25; i >= 0; --i) if (!(GetLogicalDrives() & (1u << i))) {
+        VERIFY(rejected(QString(QChar('A' + i)) + ":/WaveLink", "驱动器")); break;
+    }
+#endif
+    cachePath->setText(directory.path()); clearBefore->setChecked(false);
     for (int format : {0, 1}) {
         mode->setCurrentIndex(format); messages.lastTitle.clear(); record->click();
         VERIFY(record->text() == "停止录制" && warning->isHidden() && warning->text().isEmpty());
@@ -1864,9 +1909,179 @@ static int layoutQuickButtonUiTests() {
 }
 #include "plotreadoutuitests.h"
 #include "spectrumlegenduitests.h"
+#include "comboboxuitests.h"
 #include "plotbackgrounduitests.h"
 #include "scopemeasurementuitests.h"
 #include "offlinehistoryuitests.h"
+static int devicePresetViewsUiTests() {
+    QTemporaryDir directory; VERIFY(directory.isValid());
+    QSettings settings("WaveLink", "WaveLink"), advanced("WaveLink", "AdvancedApp");
+    ProtocolProfile profile; QString error;
+    VERIFY(ProtocolProfileValidator::profile(ProtocolProfileValidator::keyValueTemplate(true), profile, error));
+    ProtocolProfileStore store; VERIFY(store.load(error));
+    auto snapshot = store.snapshot(); snapshot.profiles = {profile};
+    snapshot.shared.kind = "custom"; snapshot.shared.id = profile.id;
+    VERIFY(store.commit(snapshot, error));
+    const QStringList titles{"主视图", "独立视图: CBF (MHz)", "独立视图: IR", "独立视图: RED"};
+    // A previous session can contain placeholders for docks not created yet.
+    QMainWindow savedLayout;
+    for (const auto &title : titles) {
+        auto dock = new QDockWidget(title, &savedLayout);
+        dock->setObjectName("PlotDock_" + title);
+        dock->setWidget(new QLabel(title));
+        savedLayout.addDockWidget(Qt::TopDockWidgetArea, dock);
+    }
+    savedLayout.resize(1200, 900); savedLayout.show(); QCoreApplication::processEvents();
+    const auto horizontalState = savedLayout.saveState();
+    savedLayout.hide();
+    QByteArray outerState;
+    for (bool restoreSavedLayout : {false, true}) for (int height : {0, 300}) for (bool visibleBeforeFrame : {true, false}) {
+        settings.clear(); advanced.clear();
+        settings.setValue("editCacheDir", directory.path());
+        settings.setValue("Plot/DetachedWaveformHeight", height);
+        if (restoreSavedLayout) {
+            settings.setValue("windowState", outerState);
+            settings.setValue("innerWindowState", horizontalState);
+        }
+        advanced.setValue("InterfaceType", 2); settings.sync(); advanced.sync();
+        MainWindow window; window.resize(1200, 900);
+        if (outerState.isEmpty()) outerState = window.saveState();
+        bool startupSettled = false;
+        QTimer::singleShot(250, &window, [&] { startupSettled = true; });
+        if (visibleBeforeFrame) window.show();
+        VERIFY(until([&] { return window.findChild<QLabel *>("lblProtocolSummary")->text().contains("已应用"); }));
+        if (visibleBeforeFrame) VERIFY(until([&] { return startupSettled; }));
+        auto mode = window.findChild<QToolButton *>("btnDataTransceiveMode"); VERIFY(mode);
+        if (restoreSavedLayout) mode->click();
+        const QVector<double> frame{11, 22, 33};
+        VERIFY(QMetaObject::invokeMethod(&window, "handleChannelsUpdated", Q_ARG(QVector<double>, frame)));
+        if (restoreSavedLayout) mode->click();
+        if (!visibleBeforeFrame) window.show();
+        VERIFY(until([&] { return startupSettled; }));
+        QList<QDockWidget *> docks;
+        for (const auto &title : titles) {
+            auto dock = window.findChild<QDockWidget *>("PlotDock_" + title);
+            VERIFY(dock); docks.append(dock);
+        }
+        const auto stacked = [&] {
+            for (int i = 0; i < docks.size(); ++i) {
+                const auto rect = docks[i]->geometry();
+                if (!docks[i]->isVisible() || rect.width() <= 0 || rect.height() <= 0) return false;
+                if (i && (rect.left() != docks[0]->x() || rect.width() != docks[0]->width()
+                    || rect.top() <= docks[i - 1]->geometry().bottom())) return false;
+            }
+            return true;
+        };
+        if (!until(stacked)) {
+            for (auto dock : docks) std::cerr << dock->windowTitle().toStdString()
+                << " x=" << dock->x() << " y=" << dock->y() << " w=" << dock->width() << " h=" << dock->height() << "\n";
+            VERIFY(stacked());
+        }
+        for (int i = 1; i < docks.size(); ++i) {
+            auto plot = docks[i]->findChild<QCustomPlot *>();
+            VERIFY(plot && plot->graphCount() == 1 && plot->graph(0)->visible());
+            auto scope = plot->findChild<PlotMeasurementController *>();
+            VERIFY(scope && !scope->isEnabled());
+            if (height) VERIFY(until([&] { return plot->height() == height; }));
+        }
+        if (!artifactDirectory.isEmpty()) window.grab().save(artifactDirectory
+            + QString("/cbf-views-%1-%2-%3.png").arg(restoreSavedLayout).arg(height).arg(visibleBeforeFrame));
+        window.findChild<QPushButton *>("btnMergeAllViews")->click();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        VERIFY(QMetaObject::invokeMethod(&window, "handleChannelsUpdated", Q_ARG(QVector<double>, frame)));
+        int plotCount = 0;
+        for (auto dock : window.findChildren<QDockWidget *>()) if (dock->objectName().startsWith("PlotDock_")) ++plotCount;
+        VERIFY(plotCount == 1); // A later frame must not undo the user's merge.
+        window.close();
+    }
+    std::cout << "CBF device preset: vertical first-frame views before/after show, automatic/manual height and one-shot splitting passed.\n";
+    return 0;
+}
+static int thinkGearLiveUiTests() {
+    QString error;
+    auto definition = ProtocolProfileValidator::thinkGearTemplate();
+    auto legacySettings = definition.value("thinkGear").toObject();
+    legacySettings.insert("baudRate", 57600);
+    definition.insert("thinkGear", legacySettings);
+    auto fields = definition.value("channels").toArray();
+    const int channelCount = fields.size();
+    auto first = fields.first().toObject();
+    first.insert("name", "试验脑波");
+    fields[0] = first;
+    definition.insert("channels", fields);
+    ProtocolProfile profile;
+    VERIFY(ProtocolProfileValidator::profile(definition, profile, error));
+    auto textDefinition = ProtocolEditorWidget::example(false);
+    ProtocolProfile unconfigured, rated;
+    VERIFY(ProtocolProfileValidator::profile(textDefinition, unconfigured, error));
+    textDefinition.insert("id", QUuid::createUuid().toString(QUuid::WithoutBraces));
+    textDefinition.insert("name", "自定义串口速率");
+    textDefinition.insert("serialBaudRate", 250000);
+    VERIFY(ProtocolProfileValidator::profile(textDefinition, rated, error));
+    ProtocolProfileStore store;
+    VERIFY(store.load(error));
+    auto snapshot = store.snapshot();
+    snapshot.profiles = {profile, unconfigured, rated};
+    snapshot.shared.kind = "custom";
+    snapshot.shared.id = profile.id;
+    VERIFY(store.commit(snapshot, error));
+    QSettings("WaveLink", "WaveLink").setValue("comboBaudRate", 4);
+    QSettings("WaveLink", "AdvancedApp").setValue("InterfaceType", 0);
+
+    auto port = new ReceivePort;
+    auto worker = new TestSerialHandler(port);
+    MainWindow window(nullptr, worker);
+    window.show();
+    auto open = window.findChild<QPushButton *>("btnOpenClose");
+    auto baud = window.findChild<QComboBox *>("comboBaudRate");
+    auto rate = window.findChild<QDoubleSpinBox *>("spinFs");
+    auto summary = window.findChild<QLabel *>("lblProtocolSummary");
+    auto interfaces = window.findChild<QComboBox *>("comboInterface");
+    auto profiles = window.findChild<QComboBox *>("comboCustomProfile");
+    VERIFY(open && baud && rate && summary && interfaces && profiles);
+    const auto applied = [&] { return open->isEnabled() && summary->text().contains("已应用"); };
+    const auto selectProfile = [&](const ProtocolProfile &selected) {
+        profiles->setCurrentIndex(profiles->findData(selected.id));
+        return until([&] { return applied() && store.load(error) && store.snapshot().shared.id == selected.id; });
+    };
+    const auto selectInterface = [&](int id) {
+        interfaces->setCurrentIndex(interfaces->findData(id));
+        return until(applied);
+    };
+    VERIFY(until(applied));
+    VERIFY(baud->currentText() == "115200" && rate->value() == 512
+        && summary->text().contains(QString("TGAM / ThinkGear · %1 通道").arg(channelCount)));
+    VERIFY(selectProfile(rated) && baud->currentText() == "250000");
+    baud->setCurrentIndex(baud->findText("230400"));
+    VERIFY(selectProfile(unconfigured) && baud->currentText() == "230400");
+    VERIFY(selectInterface(1) && selectProfile(rated) && baud->currentText() == "230400");
+    VERIFY(selectInterface(0) && baud->currentText() == "250000");
+    VERIFY(selectProfile(profile) && baud->currentText() == "57600");
+    auto ports = window.findChild<QComboBox *>("comboPorts");
+    auto poll = window.findChild<QTimer *>("serialHardwareCheckTimer");
+    VERIFY(ports && poll);
+    poll->stop();
+    ports->clear();
+    ports->addItem("SOFTWARE_ONLY", "SOFTWARE_ONLY");
+    open->click();
+    VERIFY(until([&] { return open->text().contains("关闭串口"); }));
+    VERIFY(selectProfile(rated) && baud->currentText() == "57600");
+    open->click();
+    VERIFY(until([&] { return open->text().contains("打开串口") && baud->currentText() == "250000"; }));
+    VERIFY(selectProfile(profile) && baud->currentText() == "57600");
+    baud->setCurrentIndex(baud->findText("115200"));
+    open->click();
+    VERIFY(until([&] { return open->text().contains("关闭串口"); }) && baud->currentText() == "115200");
+    const QByteArray waveform = QByteArray::fromHex("AAAA048002FFFE80");
+    VERIFY(feed(worker, port, waveform.left(4)) && feed(worker, port, waveform.mid(4)));
+    auto mainDock = window.findChild<QDockWidget *>(QStringLiteral("PlotDock_主视图"));
+    VERIFY(mainDock);
+    auto plot = mainDock->findChild<QCustomPlot *>();
+    VERIFY(plot && until([&] { return plot->graphCount() == channelCount && plot->graph(0)->dataCount() == 1; }));
+    VERIFY(plot->graph(0)->name() == "试验脑波" && plot->graph(0)->data()->constBegin()->value == -2);
+    window.close();
+    return 0;
+}
 int main(int argc, char **argv) {
     std::cout.setf(std::ios::unitbuf);
     TestRegistrySandbox registry; VERIFY(registry.ready()); QApplication app(argc, argv);
@@ -1882,10 +2097,12 @@ int main(int argc, char **argv) {
     QStandardPaths::setTestModeEnabled(true); app.setApplicationName("WaveLinkProtocolLiveUi-" + QUuid::createUuid().toString(QUuid::WithoutBraces));
     const int font = QFontDatabase::addApplicationFont("C:/Windows/Fonts/msyh.ttc"); if (font >= 0) app.setFont(QFont(QFontDatabase::applicationFontFamilies(font).value(0), 9));
     if (qEnvironmentVariableIsSet("WAVELINK_RANGE_SLIDER_UI_ONLY")) return rangeSliderThemeTests();
+    if (qEnvironmentVariableIsSet("WAVELINK_COMBOBOX_UI_ONLY")) return comboBoxUiTests();
     if (qEnvironmentVariableIsSet("WAVELINK_PLOT_READOUT_UI_ONLY")) return plotReadoutUiTests();
     if (qEnvironmentVariableIsSet("WAVELINK_SPECTRUM_LEGEND_UI_ONLY")) return spectrumLegendUiTests();
     if (qEnvironmentVariableIsSet("WAVELINK_PLOT_BACKGROUND_UI_ONLY")) return plotBackgroundUiTests();
     if (qEnvironmentVariableIsSet("WAVELINK_SCOPE_MEASUREMENT_UI_ONLY")) return scopeMeasurementUiTests();
+    if (qEnvironmentVariableIsSet("WAVELINK_DEVICE_PRESET_VIEWS_UI_ONLY")) return devicePresetViewsUiTests();
     if (qEnvironmentVariableIsSet("WAVELINK_OFFLINE_HISTORY_UI_ONLY")) return offlineHistoryUiTests(offscreenMessages);
     if (qEnvironmentVariableIsSet("WAVELINK_PAGED_OFFLINE_UI_ONLY")) return offlineHistoryUiTests(offscreenMessages, true);
     if (qEnvironmentVariableIsSet("WAVELINK_DETACHED_REMOVAL_UI_ONLY")) return detachedChannelRemovalUiTests();
@@ -1911,6 +2128,7 @@ int main(int argc, char **argv) {
     if (qEnvironmentVariableIsSet("WAVELINK_PLOT_UI_ONLY")) return plotInteractionTests();
     if (qEnvironmentVariableIsSet("WAVELINK_FILE_SEND_UI_ONLY")) return fileSendUiTests(dir.path(), offscreenMessages);
     if (qEnvironmentVariableIsSet("WAVELINK_TCP_SERVER_UI_ONLY")) return networkUiTests(dir.path(), offscreenMessages);
+    if (qEnvironmentVariableIsSet("WAVELINK_THINKGEAR_LIVE_UI_ONLY")) return thinkGearLiveUiTests();
     ProtocolProfile text, binary, variable; VERIFY(ProtocolProfileValidator::profile(ProtocolEditorWidget::example(false), text, error)); VERIFY(ProtocolProfileValidator::profile(ProtocolEditorWidget::example(true), binary, error));
     VERIFY(ProtocolProfileValidator::profile(ProtocolEditorWidget::lengthExample(), variable, error));
     ProtocolProfileStore store; VERIFY(store.load(error)); auto snapshot = store.snapshot(); snapshot.profiles = {text, binary, variable}; snapshot.shared.kind = "custom"; snapshot.shared.id = text.id; VERIFY(store.commit(snapshot, error));
@@ -2070,9 +2288,16 @@ int main(int argc, char **argv) {
                         if (argc > 1) manager->grab().save(QString::fromLocal8Bit(argv[1]) + QString("/protocol-maximized-%1-light.png").arg(row));
                     }
                     protocolList->setCurrentRow(0); app.processEvents();
-                    auto description = editor->findChild<QPlainTextEdit *>("protocolDescription");
+                    auto baudRate = editor->findChild<QComboBox *>("protocolSerialBaudRate");
+                    auto baudRateHint = editor->findChild<QLabel *>("protocolSerialBaudRateHint");
                     auto firstField = editor->findChild<QComboBox *>("protocol_encoding");
-                    const int sectionGap = firstField->mapTo(editor, QPoint()).y() - description->mapTo(editor, QPoint()).y() - description->height();
+                    auto mainBaudRate = window.findChild<QComboBox *>("comboBaudRate");
+                    const int hintGap = baudRateHint->mapTo(editor, QPoint()).y() - baudRate->mapTo(editor, QPoint()).y() - baudRate->height();
+                    const int sectionGap = firstField->mapTo(editor, QPoint()).y() - baudRateHint->mapTo(editor, QPoint()).y() - baudRateHint->height();
+                    managerLayoutOk = managerLayoutOk && hintGap >= 6 && hintGap <= 12
+                        && baudRate->count() == mainBaudRate->count() + 1 && baudRate->itemText(0) == "None";
+                    for (int i = 0; i < mainBaudRate->count(); ++i)
+                        managerLayoutOk = managerLayoutOk && baudRate->itemText(i + 1) == mainBaudRate->itemText(i);
                     managerLayoutOk = managerLayoutOk && sectionGap >= 8 && sectionGap <= 30;
                     managerLightOk = protocolList->palette().color(QPalette::Base).lightness() > 200 && headerEmptyAreasThemed(false);
                     if (argc > 1) manager->grab().save(QString::fromLocal8Bit(argv[1]) + "/protocol-three-columns-light.png");
@@ -2226,7 +2451,12 @@ int main(int argc, char **argv) {
                 && preset.findChild<QLabel *>("lblProtocolSummary")->text().contains("已应用"); }));
             bool portMatches = false; for (auto portSpin : preset.findChildren<QSpinBox *>())
                 if (portSpin->maximum() == 65535 && portSpin->value() == 4970) portMatches = true;
-            VERIFY(portMatches); preset.close();
+            VERIFY(portMatches);
+            auto interfaces = preset.findChild<QComboBox *>("comboInterface");
+            interfaces->setCurrentIndex(interfaces->findData(0));
+            VERIFY(until([&] { return interfaces->currentData().toInt() == 0
+                && preset.findChild<QLabel *>("lblProtocolSummary")->text().contains("已应用"); }));
+            preset.close();
         }
         // Opting out still allows other interfaces and keeps the main view.
         auto devicePreset = d.value("devicePreset").toObject(); devicePreset.insert("enabled", false); d.insert("devicePreset", devicePreset);

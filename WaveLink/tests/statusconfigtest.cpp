@@ -49,6 +49,45 @@ int main(int argc,char **argv){
     {QSettings ui(status+".ui.ini",QSettings::IniFormat);ui.setValue("selectedPanel",panel.id);ui.setValue("geometry",QByteArray("geometry"));ui.sync();}
     CHECK(ProtocolConfigTransfer::exportFile(ini,protocols.snapshot(),command,error));QVariantMap values;CHECK(ProtocolConfigTransfer::read(ini,values,error));CHECK(values.contains("StatusPanel/json")&&values["StatusPanel/selectedId"].toString()==panel.id);
     const auto original=read(status);CHECK(!ProtocolConfigTransfer::exportFile(status,protocols.snapshot(),command,error));CHECK(read(status)==original);CHECK(!ProtocolConfigTransfer::exportFile(command+".lock",protocols.snapshot(),command,error));CHECK(!ProtocolConfigTransfer::exportFile(status+".ui.ini",protocols.snapshot(),command,error));
+    {
+        auto modern = protocols.snapshot();
+        modern.profiles[0].definition.insert("serialBaudRate", 250000);
+        ProtocolProfile thinkGear;
+        CHECK(ProtocolProfileValidator::profile(ProtocolProfileValidator::thinkGearTemplate(), thinkGear, error));
+        modern.profiles.append(thinkGear);
+        modern.shared.id = thinkGear.id;
+        auto boundPanel = panel;
+        boundPanel.bindingMode = BindingMode::Locked;
+        boundPanel.protocolId = snapshot.shared.id;
+        boundPanel.protocolShape = StatusMonitoring::Session::structure(snapshot.shared, modern.profiles[0]);
+        boundPanel.items[0].protocolShape = boundPanel.protocolShape;
+        const auto boundPath = dir.filePath("modern_status.json");
+        Store boundStore(boundPath);
+        QVector<Panel> exportedPanels;
+        CHECK(boundStore.load(exportedPanels, error) && boundStore.save({boundPanel}, error));
+        QCoreApplication::setApplicationVersion("0.16");
+        QSettings main("WaveLink", "WaveLink"), advanced("WaveLink", "AdvancedApp");
+        main.setValue("comboBaudRate", -1);
+        advanced.setValue("BaudRate", 250000);
+        const auto exportPath = dir.filePath("modern.ini");
+        CHECK(ProtocolConfigTransfer::exportFile(exportPath, modern, command, error, boundPath));
+        QVariantMap exported;
+        CHECK(ProtocolConfigTransfer::read(exportPath, exported, error));
+        CHECK(exported.value("DataProtocols/sourceVersion").toString() == "0.16"
+            && exported.value("DataProtocols/minimumAppVersion").toString() == "0.16"
+            && exported.value("WaveLink/comboBaudRate").toInt() == -1
+            && exported.value("AdvancedApp/BaudRate").toInt() == 250000 && exported.contains("CommandPanel/json"));
+        ProtocolSnapshot result;
+        CHECK(ProtocolProfileValidator::decode(exported.value("DataProtocols/json").toString().toUtf8(), true, result, error));
+        CHECK(result.profiles.size() == 2 && result.profiles[0].serialBaudRate() == 250000 && result.shared.id == thinkGear.id);
+        CHECK(!ProtocolConfigTransfer::needsV016(snapshot) && !values.contains("DataProtocols/minimumAppVersion"));
+        CHECK(decode(exported.value("StatusPanel/json").toString().toUtf8(), exportedPanels, error));
+        CHECK(exportedPanels[0].protocolShape == boundPanel.protocolShape && exportedPanels[0].items[0].protocolShape == boundPanel.protocolShape);
+        ProtocolProfileStore imported(dir.filePath("modern_protocols.json"));
+        CHECK(imported.load(error) && ProtocolConfigTransfer::apply(exported, imported, 1, true, 0, command, error));
+        CHECK(imported.snapshot().profiles.size() == 2 && imported.snapshot().shared.id == thinkGear.id
+            && imported.snapshot().profiles[0].serialBaudRate() == 250000 && !main.contains("DataProtocols/minimumAppVersion"));
+    }
     // Append remaps the protocol, panel, item, shared-source and matching-row IDs.
     CHECK(ProtocolConfigTransfer::apply(values,protocols,0,true,0,command,error,2));Store appended(status);CHECK(appended.load(loaded,error));CHECK(loaded.size()==2&&loaded[1].name=="设备状态_1"&&loaded[1].id!=panel.id);
     CHECK(loaded[0].layoutRows == panel.layoutRows);

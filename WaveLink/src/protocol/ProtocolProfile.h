@@ -25,7 +25,9 @@ struct ProtocolProfile {
     bool isDynamicArray() const { return definition.contains("array"); }
     bool isDelimiterFramed() const { return definition.value("type") == QJsonValue("binary") && definition.value("frame").toObject().value("mode") == QJsonValue("delimiter"); }
     bool isKeyValue() const { return definition.value("type") == QJsonValue("keyvalue"); }
+    bool isThinkGear() const { return definition.value("type") == QJsonValue("thinkgear"); }
     bool recordsConvertedValues() const { return definition.value("recordingValueMode") == QJsonValue("converted"); }
+    int serialBaudRate() const { return definition.value("serialBaudRate").toInt(); }
 
     // Configured fields retain their order. Text protocols additionally emit
     // unconfigured columns in source order, with stable default identities.
@@ -66,6 +68,7 @@ public:
     static bool parseHex(const QString &text, QByteArray &output);
     static int typeBytes(const QString &type);
     static QJsonObject keyValueTemplate(bool cbf = false);
+    static QJsonObject thinkGearTemplate();
     // Standard editor/store rules. Repair only during migration of a valid
     // stored profile; editing keeps conflicting limits visible to the user.
     static QJsonObject standardizeBinary(QJsonObject definition, bool repairLimits = false);

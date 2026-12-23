@@ -8,7 +8,9 @@ namespace DataProtocols {
 class ProtocolConfigTransfer {
 public:
     static bool read(const QString &path, QVariantMap &values, QString &error);
-    static bool exportFile(const QString &path, const ProtocolSnapshot &snapshot, const QString &commandPath, QString &error, const QString &statusPath = {});
+    static bool needsV016(const ProtocolSnapshot &snapshot);
+    static bool exportFile(const QString &path, const ProtocolSnapshot &snapshot, const QString &commandPath,
+                           QString &error, const QString &statusPath = {});
     // policy: -1 skip, otherwise ProtocolImportMode. commandMode: 0 skip,
     // 1 replace, 2 append. statusMode uses the same skip/replace/append values.
     // Missing status blocks leave existing panels intact. Missing protocol

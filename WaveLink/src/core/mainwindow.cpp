@@ -1,4 +1,6 @@
 #include "mainwindow.h"
+#include "cachepath.h"
+#include "serialbaudrates.h"
 #include <QTime>
 #include <QProcess>
 #include <QDir>
@@ -870,27 +872,13 @@ void MainWindow::setupDockWidgets()
     serialLayout->setHorizontalSpacing(6);
     comboPorts = new QComboBox();
     comboPorts->setObjectName(QStringLiteral("comboPorts"));
-    QString savedPort = settings.value("Port", "").toString();
-    if (!savedPort.isEmpty()) {
-        comboPorts->addItem(savedPort);
-        comboPorts->setCurrentText(savedPort);
-    }
+    comboPorts->addItem(QStringLiteral("未检测到串口设备"));
     
     comboBaudRate = new QComboBox();
     comboBaudRate->setObjectName(QStringLiteral("comboBaudRate"));
-    // Keep the saved selection IDs independent of the display order.
-    comboBaudRate->addItem("9600", 0);
-    comboBaudRate->addItem("19200", 1);
-    comboBaudRate->addItem("38400", 2);
-    comboBaudRate->addItem("57600", 3);
-    comboBaudRate->addItem("115200", 4);
-    comboBaudRate->addItem("230400", 230400);
-    comboBaudRate->addItem("460800", 5);
-    comboBaudRate->addItem("921600", 6);
-    comboBaudRate->addItem("1000000", 7);
-    comboBaudRate->addItem("2000000", 8);
-    comboBaudRate->setCurrentText(settings.value("BaudRate", "115200").toString());
     comboBaudRate->setEditable(true);
+    for (const auto &preset : SerialBaudRates::Presets)
+        comboBaudRate->addItem(QString::number(preset.rate), preset.savedId);
     
     comboDataBits = new QComboBox();
     comboDataBits->addItems({"5", "6", "7", "8"});
@@ -979,6 +967,11 @@ void MainWindow::setupDockWidgets()
     breakLayout->addWidget(spinSerialBreakMs, 1);
     breakLayout->addWidget(btnSerialBreak, 1);
     serialLayout->addRow(breakLabel, breakLayout);
+    lblSerialBreakAvailability = new QLabel(QStringLiteral("当前设备的 Break 不可用，普通收发可用。"));
+    lblSerialBreakAvailability->setObjectName(QStringLiteral("lblSerialBreakAvailability"));
+    lblSerialBreakAvailability->setWordWrap(true);
+    lblSerialBreakAvailability->hide();
+    serialLayout->addRow(lblSerialBreakAvailability);
     serialSendStatusWidget = new QWidget();
     auto sendStatusLayout = new QHBoxLayout(serialSendStatusWidget);
     sendStatusLayout->setContentsMargins(0, 0, 0, 0);
@@ -1197,12 +1190,14 @@ void MainWindow::setupDockWidgets()
     QString defaultPath = QDir::toNativeSeparators(QCoreApplication::applicationDirPath() + "/DataLogs");
     editCacheDir->setText(settings.value("CacheDir", defaultPath).toString());
     editCacheDir->setObjectName("editCacheDir");
-    editCacheDir->setToolTip(QStringLiteral("缓存路径仅在本机保存，不随全局配置导入、导出。"));
+    editCacheDir->setToolTip(QStringLiteral("请选择本机已有、可写的文件夹。录制时自动创建 WaveLink_Cache 子文件夹。\n缓存路径仅在本机保存，不随全局配置导入、导出。"));
     
     QPushButton *btnSelectCacheDir = new QPushButton("📁");
     btnSelectCacheDir->setObjectName("btnSelectCacheDir");
     connect(btnSelectCacheDir, &QPushButton::clicked, this, [this]() {
-        QString dir = QFileDialog::getExistingDirectory(this, "选择缓存路径", editCacheDir->text());
+        const QString current = editCacheDir->text();
+        QString dir = QFileDialog::getExistingDirectory(this, "选择缓存路径",
+            CachePath::directoryError(current).isEmpty() ? current : CachePath::defaultDirectory());
         if (!dir.isEmpty()) {
             editCacheDir->setText(QDir::toNativeSeparators(dir));
             QSettings settings("MyCompany", "WaveLink");
@@ -1397,7 +1392,7 @@ void MainWindow::setupDockWidgets()
     connect(spinServerPort, QOverload<int>::of(&QSpinBox::valueChanged), this, [](int port) { QSettings("WaveLink", "AdvancedApp").setValue("ServerPort", port); });
     // Protocol selection is persisted only after the worker acknowledges it.
     connect(comboPorts, &QComboBox::currentTextChanged, this, [this](const QString &text){
-        if (!text.isEmpty()) {
+        if (!comboPorts->currentData().toString().isEmpty()) {
             QSettings settings("WaveLink", "AdvancedApp");
             settings.setValue("Port", text);
             

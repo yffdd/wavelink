@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "cachepath.h"
 #include "plotmeasurementcontroller.h"
 #include "receiveconsolebuffer.h"
 #include "systemsettingsdialog.h"
@@ -268,8 +269,8 @@ void MainWindow::saveConfig()
         const auto selection = m_protocolStore->snapshot().shared;
         settings.setValue("comboProtocol", selection.kind == "custom" ? 4 : selection.legacyIndex());
     }
-    const QVariant baudRateId = comboBaudRate->currentData();
-    settings.setValue("comboBaudRate", baudRateId.isValid() ? baudRateId.toInt() : -1);
+    const int baudRateIndex = comboBaudRate->findText(comboBaudRate->currentText());
+    settings.setValue("comboBaudRate", baudRateIndex >= 0 ? comboBaudRate->itemData(baudRateIndex).toInt() : -1);
     settings.setValue("comboDataBits", comboDataBits->currentIndex());
     settings.setValue("comboParity", comboParity->currentIndex());
     settings.setValue("comboStopBits", comboStopBits->currentIndex());
@@ -384,6 +385,7 @@ void MainWindow::loadConfig()
             restoreState(winState);
             if (!innerWinState.isEmpty() && innerMainWindow) {
                 innerMainWindow->restoreState(innerWinState);
+                restoreDevicePresetViewLayout();
             }
             if (hasActivePlotMeasurements() || m_detachedWaveformHeight > 0) equalizePlotHeights();
             if (consoleSplitter && !m_normalConsoleSplitterState.isEmpty()) {
@@ -418,7 +420,13 @@ void MainWindow::loadConfig()
         QMetaObject::invokeMethod(comboServerIP, "currentTextChanged", Q_ARG(QString, comboServerIP->currentText()));
     }
     if (!m_protocolInitialized) { const QSignalBlocker blocker(comboProtocol); comboProtocol->setCurrentIndex(qBound(0, settings.value("comboProtocol", 1).toInt(), 3)); }
-    comboBaudRate->setCurrentIndex(comboBaudRate->findData(settings.value("comboBaudRate", 4).toInt())); // 115200 default
+    const int baudRateIndex = comboBaudRate->findData(settings.value("comboBaudRate", -1).toInt());
+    if (baudRateIndex >= 0)
+        comboBaudRate->setCurrentIndex(baudRateIndex);
+    else {
+        const int savedBaud = QSettings("WaveLink", "AdvancedApp").value("BaudRate", 115200).toInt();
+        setSerialBaudRate(savedBaud > 0 ? savedBaud : 115200);
+    }
     comboDataBits->setCurrentIndex(settings.value("comboDataBits", 3).toInt());
     comboParity->setCurrentIndex(settings.value("comboParity", 0).toInt());
     comboStopBits->setCurrentIndex(settings.value("comboStopBits", 0).toInt());
@@ -438,7 +446,7 @@ void MainWindow::loadConfig()
     updateSerialFlowControls();
     spinSerialBreakMs->setValue(qBound(1, settings.value("Serial/BreakDurationMs", 250).toInt(), 5000));
     spinFs->setValue(settings.value("spinFs", 250.0).toDouble());
-    editCacheDir->setText(settings.value("editCacheDir", QDir::homePath() + "/Downloads").toString());
+    editCacheDir->setText(settings.value("editCacheDir", CachePath::defaultDirectory()).toString());
     comboRecordingMode->setCurrentIndex(
         settings.value("comboRecordingMode", settings.value("RecordingMode", 0)).toInt());
     spinCacheLimit->setValue(settings.value("spinCacheLimit", settings.value("CacheLimit", 500)).toInt());
@@ -505,7 +513,7 @@ void MainWindow::loadConfig()
 
 void MainWindow::onExportConfig()
 {
-    QString fileName = QFileDialog::getSaveFileName(this, "导出全局配置", "WaveLinkConfig.ini", "Config Files (*.ini)");
+    const QString fileName = QFileDialog::getSaveFileName(this, "导出全局配置", "WaveLinkConfig.ini", "Config Files (*.ini)");
     if (fileName.isEmpty()) return;
     
     if (!m_protocolStore || !m_protocolStore->ready() || m_protocolApplyPending || m_configRecoveryPending) {
@@ -515,9 +523,16 @@ void MainWindow::onExportConfig()
     if(m_statusWindow)m_statusWindow->savePreferences();
     QString error;
     const auto cmdPath = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath("cmd_panels.json");
-    if (DataProtocols::ProtocolConfigTransfer::exportFile(fileName, m_protocolStore->snapshot(), cmdPath, error))
-        QMessageBox::information(this, "导出成功", QString("全局配置已导出。\n包含全部 %1 个自定义协议及当前数据协议选择。%2")
-            .arg(m_protocolStore->snapshot().profiles.size()).arg((QFile::exists(cmdPath) ? QString("\n命令交互面板配置也已包含。") : QString())+"\n状态监视面板及窗口偏好也已包含。\n缓存路径仅保存在本机，不包含在导出配置中。"));
+    const auto &snapshot = m_protocolStore->snapshot();
+    using DataProtocols::ProtocolConfigTransfer;
+    if (ProtocolConfigTransfer::exportFile(fileName, snapshot, cmdPath, error)) {
+        QString message = QStringLiteral("全局配置已导出。\n包含全部 %1 个自定义协议及当前数据协议选择。").arg(snapshot.profiles.size());
+        if (ProtocolConfigTransfer::needsV016(snapshot))
+            message += "\n此文件的协议库需要 v0.16 或更新版本。在旧版导入时，可选择跳过协议库。";
+        if (QFile::exists(cmdPath)) message += "\n命令交互面板配置也已包含。";
+        message += "\n状态监视面板及窗口偏好也已包含。\n缓存路径仅保存在本机。";
+        QMessageBox::information(this, "导出成功", message);
+    }
     else QMessageBox::critical(this, "导出失败", error);
 }
 
@@ -537,6 +552,11 @@ void MainWindow::onImportConfig()
         QDialog dialog(this); dialog.setObjectName("configProtocolImportDialog"); dialog.setWindowTitle("全局配置 · 自定义协议导入"); dialog.resize(660, 460); dialog.setSizeGripEnabled(true);
         auto layout = new QVBoxLayout(&dialog); auto mode = new QComboBox;
         auto intro = new QLabel("检测到全局配置包含自定义协议库。请选择导入方式；命令面板将在下一步单独选择。");
+        intro->setTextFormat(Qt::PlainText);
+        const auto sourceVersion = values.value("DataProtocols/sourceVersion").toString().left(32);
+        const auto minimumVersion = values.value("DataProtocols/minimumAppVersion").toString().left(32);
+        if (!sourceVersion.isEmpty()) intro->setText(intro->text() + QStringLiteral("\n此配置由 WaveLink v%1 导出。").arg(sourceVersion));
+        if (!minimumVersion.isEmpty()) intro->setText(intro->text() + QStringLiteral("\n协议库要求 v%1 或更新版本。").arg(minimumVersion));
         intro->setWordWrap(true); layout->addWidget(intro);
         mode->setObjectName("configProtocolImportMode");
         mode->addItems({"追加：保留现有协议，导入为新协议", "合并：按 ID 更新同一协议，添加新协议", "覆盖：替换整个自定义协议库", "跳过：保留当前协议库及协议选择"}); mode->setCurrentIndex(1); layout->addWidget(mode);
@@ -551,7 +571,8 @@ void MainWindow::onImportConfig()
             const bool ok = m_protocolStore && m_protocolStore->ready() && (skip ||
                 DataProtocols::ProtocolProfileStore::prepareImport(m_protocolStore->snapshot(), bytes, true, static_cast<DataProtocols::ProtocolImportMode>(mode->currentIndex()), restore->isChecked(), result, error));
             buttons->button(QDialogButtonBox::Ok)->setEnabled(ok);
-            QString message = !ok ? error : skip ? "协议库及协议选择保持不变。旧索引、大小端和 BLE 协议设置也不会覆盖当前选择。" :
+            QString message = !ok ? error + "\n\n可选择「跳过」继续导入其他设置。若协议来自较新版本，请在与其匹配的软件版本中导入。"
+                : skip ? "协议库及协议选择保持不变。旧索引、大小端和 BLE 协议设置也不会覆盖当前选择。" :
                 QString("新增 %1 个，更新 %2 个，移除 %3 个。\n%4\n\n导入后的协议：\n").arg(result.added).arg(result.updated).arg(result.removed)
                     .arg(restore->isChecked() ? "恢复协议选择（追加时自动映射到新 ID）。" : "保持当前协议选择；替换不能删除其引用的方案。");
             if (ok && !skip) for (const auto &p : result.snapshot.profiles) message += p.name + "\n";
